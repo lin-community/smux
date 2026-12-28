@@ -1,0 +1,240 @@
+//! Unified `Plain | Tls | Custom` transport abstraction for `smux`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.io
+import std.net
+import std.time
+import std.tls
+
+/// Closure-backed custom byte stream transport (e.g. community TLS, WebSocket, or in-memory pipe).
+pub struct SmuxCustomTransport {
+	pub readInto: (List[U8], I64) -> I64 ! io.IoError
+	pub writeAll: (Slice[U8]) -> Unit ! io.IoError
+	pub setReadTimeoutMs: (I64) -> Unit
+	pub setWriteTimeoutMs: (I64) -> Unit
+	pub close: () -> Unit
+}
+
+/// Underlying bidirectional byte transport for a `SmuxSession`.
+pub enum SmuxTransport {
+	Plain(net.TcpStream)
+	Tls(tls.TlsStream)
+	Custom(SmuxCustomTransport)
+}
+
+def SmuxTransport {
+	/// Wraps a `std.net.TcpStream` as a `SmuxTransport.Plain`.
+	pub fun FromTcp(stream: net.TcpStream) -> SmuxTransport {
+		SmuxTransport.Plain(stream)
+	}
+
+	/// Wraps a `std.tls.TlsStream` as a `SmuxTransport.Tls`.
+	pub fun FromTls(stream: tls.TlsStream) -> SmuxTransport {
+		SmuxTransport.Tls(stream)
+	}
+
+	/// Wraps a `SmuxCustomTransport` closure bundle as a `SmuxTransport.Custom`.
+	pub fun FromCustom(custom: SmuxCustomTransport) -> SmuxTransport {
+		SmuxTransport.Custom(custom)
+	}
+
+	/// Returns `true` when backed by `std.net.TcpStream`.
+	pub fun IsPlain(self) -> Bool {
+		match self {
+			.Plain(_) => true
+			_ => false
+		}
+	}
+
+	/// Returns `true` when backed by `std.tls.TlsStream`.
+	pub fun IsTls(self) -> Bool {
+		match self {
+			.Tls(_) => true
+			_ => false
+		}
+	}
+
+	/// Returns `true` when backed by `SmuxCustomTransport`.
+	pub fun IsCustom(self) -> Bool {
+		match self {
+			.Custom(_) => true
+			_ => false
+		}
+	}
+
+	/// Reads up to `max` bytes from the transport, appending directly into `buf`.
+	pub fun ReadInto(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		if max < 0 {
+			return .Err(io.IoError.New(.InvalidInput, "smux: negative read limit"))
+		}
+		if max == 0 {
+			return .Ok(0)
+		}
+		match *self {
+			.Plain(tcp0) => {
+				var tcp = tcp0
+				let res = tcp.Read(buf, max)
+				*self = SmuxTransport.Plain(tcp)
+				res
+			}
+			.Tls(ts0) => {
+				var ts = ts0
+				let res = ts.Read(buf, max)
+				*self = SmuxTransport.Tls(ts)
+				res
+			}
+			.Custom(c) => {
+				let fn = c.readInto
+				fn(buf, max)
+			}
+		}
+	}
+
+	/// Writes all bytes of `data` to the underlying transport.
+	pub fun WriteAll(var self, data: Slice[U8]) -> Unit ! io.IoError {
+		let total = data.Len()
+		if total == 0 {
+			return .Ok(.())
+		}
+		match *self {
+			.Plain(tcp0) => {
+				var tcp = tcp0
+				var off: I64 = 0
+				for off < total {
+					match tcp.Write(data[off..total]) {
+						.Ok(n) => {
+							if n <= 0 {
+								*self = SmuxTransport.Plain(tcp)
+								return .Err(io.IoError.New(.WriteZero, "smux: tcp closed during write"))
+							}
+							off += n
+						}
+						.Err(e) => {
+							if e.kind == .Interrupted {
+								continue
+							}
+							*self = SmuxTransport.Plain(tcp)
+							return .Err(e)
+						}
+					}
+				}
+				*self = SmuxTransport.Plain(tcp)
+				.Ok(.())
+			}
+			.Tls(ts0) => {
+				var ts = ts0
+				var off: I64 = 0
+				for off < total {
+					match ts.Write(data[off..total]) {
+						.Ok(n) => {
+							if n <= 0 {
+								*self = SmuxTransport.Tls(ts)
+								return .Err(io.IoError.New(.WriteZero, "smux: tls stream closed during write"))
+							}
+							off += n
+						}
+						.Err(e) => {
+							if e.kind == .Interrupted {
+								continue
+							}
+							*self = SmuxTransport.Tls(ts)
+							return .Err(e)
+						}
+					}
+				}
+				*self = SmuxTransport.Tls(ts)
+				.Ok(.())
+			}
+			.Custom(c) => {
+				let fn = c.writeAll
+				fn(data)
+			}
+		}
+	}
+
+	/// Sets the receive timeout in milliseconds (`<= 0` disables).
+	pub fun SetReadTimeoutMs(var self, ms: I64) {
+		let d = if ms > 0 {
+			time.Duration.FromMillis(ms)
+		} else {
+			time.Duration.Zero()
+		}
+		match *self {
+			.Plain(tcp0) => {
+				var tcp = tcp0
+				tcp.SetReadTimeout(d)
+				*self = SmuxTransport.Plain(tcp)
+			}
+			.Tls(ts0) => {
+				var ts = ts0
+				ts.SetReadTimeout(d)
+				*self = SmuxTransport.Tls(ts)
+			}
+			.Custom(c) => {
+				let fn = c.setReadTimeoutMs
+				fn(ms)
+			}
+		}
+	}
+
+	/// Sets the send timeout in milliseconds (`<= 0` disables).
+	pub fun SetWriteTimeoutMs(var self, ms: I64) {
+		let d = if ms > 0 {
+			time.Duration.FromMillis(ms)
+		} else {
+			time.Duration.Zero()
+		}
+		match *self {
+			.Plain(tcp0) => {
+				var tcp = tcp0
+				tcp.SetWriteTimeout(d)
+				*self = SmuxTransport.Plain(tcp)
+			}
+			.Tls(ts0) => {
+				var ts = ts0
+				ts.SetWriteTimeout(d)
+				*self = SmuxTransport.Tls(ts)
+			}
+			.Custom(c) => {
+				let fn = c.setWriteTimeoutMs
+				fn(ms)
+			}
+		}
+	}
+
+	/// Closes the underlying transport (idempotent).
+	pub fun Close(var self) {
+		match *self {
+			.Plain(tcp0) => {
+				var tcp = tcp0
+				tcp.Close()
+				*self = SmuxTransport.Plain(tcp)
+			}
+			.Tls(ts0) => {
+				var ts = ts0
+				ts.Close()
+				*self = SmuxTransport.Tls(ts)
+			}
+			.Custom(c) => {
+				let fn = c.close
+				fn()
+			}
+		}
+	}
+}
+
+def SmuxTransport: io.Reader {
+	/// Reads up to `max` bytes into `buf`, implementing `std.io.Reader`.
+	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		self.ReadInto(buf, max)
+	}
+}
+
+def SmuxTransport: io.Writer {
+	/// Writes all bytes of `data`, implementing `std.io.Writer`.
+	pub fun Write(var self, data: Slice[U8]) -> I64 ! io.IoError {
+		try self.WriteAll(data)
+		.Ok(data.Len())
+	}
+}

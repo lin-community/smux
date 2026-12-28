@@ -1,0 +1,122 @@
+//! Structured errors for the `smux` stream multiplexer.
+
+import std.io
+
+/// Classification of a `smux` protocol, session, stream, or transport error.
+pub enum SmuxErrorKind {
+	InvalidProtocol
+	InvalidVersion
+	InvalidCommand
+	InvalidFrame
+	InvalidConfig
+	StreamClosed
+	SessionClosed
+	WriteClosed
+	Timeout
+	BufferOverflow
+	Io
+}
+
+def SmuxErrorKind: Eq, ToString {
+	/// Returns `true` if two error kinds are identical.
+	@NoGC
+	pub fun Eq(self, other: SmuxErrorKind) -> Bool {
+		let a: I64 = match self {
+			.InvalidProtocol => 0
+			.InvalidVersion => 1
+			.InvalidCommand => 2
+			.InvalidFrame => 3
+			.InvalidConfig => 4
+			.StreamClosed => 5
+			.SessionClosed => 6
+			.WriteClosed => 7
+			.Timeout => 8
+			.BufferOverflow => 9
+			.Io => 10
+		}
+		let b: I64 = match other {
+			.InvalidProtocol => 0
+			.InvalidVersion => 1
+			.InvalidCommand => 2
+			.InvalidFrame => 3
+			.InvalidConfig => 4
+			.StreamClosed => 5
+			.SessionClosed => 6
+			.WriteClosed => 7
+			.Timeout => 8
+			.BufferOverflow => 9
+			.Io => 10
+		}
+		a == b
+	}
+
+	/// Returns the canonical lowercase label for this error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidProtocol => "invalid protocol"
+			.InvalidVersion => "invalid version"
+			.InvalidCommand => "invalid command"
+			.InvalidFrame => "invalid frame"
+			.InvalidConfig => "invalid config"
+			.StreamClosed => "stream closed"
+			.SessionClosed => "session closed"
+			.WriteClosed => "write closed"
+			.Timeout => "timeout"
+			.BufferOverflow => "buffer overflow"
+			.Io => "io error"
+		}
+	}
+}
+
+/// Structured error returned by `smux` frame, session, and stream operations.
+pub struct SmuxError {
+	pub kind: SmuxErrorKind
+	pub message: String
+}
+
+def SmuxError {
+	/// Creates a new `SmuxError` with `kind` and human-readable `message`.
+	pub fun New(kind: SmuxErrorKind, message: String) -> SmuxError {
+		SmuxError{ kind: kind; message: message }
+	}
+
+	/// Maps a `std.io.IoError` into a `SmuxError`.
+	pub fun FromIoError(err: io.IoError) -> SmuxError {
+		let kind: SmuxErrorKind = match err.kind {
+			.TimedOut => .Timeout
+			.BrokenPipe => .SessionClosed
+			.ConnectionReset => .SessionClosed
+			.UnexpectedEof => .SessionClosed
+			_ => .Io
+		}
+		SmuxError{ kind: kind; message: err.ToString() }
+	}
+
+	/// Maps this `SmuxError` into a `std.io.IoError`.
+	pub fun ToIoError(self) -> io.IoError {
+		let kind: io.IoErrorKind = match self.kind {
+			.Timeout => .TimedOut
+			.StreamClosed => .BrokenPipe
+			.SessionClosed => .BrokenPipe
+			.WriteClosed => .BrokenPipe
+			.InvalidConfig => .InvalidInput
+			.InvalidProtocol => .InvalidInput
+			.InvalidVersion => .InvalidInput
+			.InvalidCommand => .InvalidInput
+			.InvalidFrame => .InvalidInput
+			.BufferOverflow => .Other
+			.Io => .Other
+		}
+		io.IoError.New(kind, self.ToString())
+	}
+}
+
+def SmuxError: ToString {
+	/// Formats this error as `message`, or as the `kind` name when `message` is empty.
+	pub fun ToString(self) -> String {
+		if self.message.Len() == 0 {
+			return self.kind.ToString()
+		}
+		self.message
+	}
+}

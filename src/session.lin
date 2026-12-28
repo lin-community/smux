@@ -1,0 +1,900 @@
+//! `SmuxSession` multiplexing engine: framing I/O loops, stream lifecycle,
+//! `CMD_NOP` keepalive + timeout detection, and v2 `CMD_UPD` dispatch.
+
+@file:When(BuildTarget.HAS_NET)
+
+import core.atomic
+import std.io
+import std.net
+import std.time
+import std.tls
+
+const WRITE_QUEUE_MAX_ITEMS: I64 = 512
+const READ_CHUNK_BYTES: I64 = 16384
+
+struct WriteQueueState {
+	items: List[List[U8]]
+	head: I64
+	closed: Bool
+	closeErr: ?SmuxError
+	notEmptyClosed: Bool
+	notFullClosed: Bool
+}
+
+struct WriteQueue {
+	mu: Mutex[WriteQueueState]
+	notEmpty: Channel[Unit]
+	notFull: Channel[Unit]
+	maxItems: I64
+}
+
+fun NewWriteQueue(maxItems: I64) -> ^WriteQueue {
+	box WriteQueue{
+		mu: Mutex[WriteQueueState].New(WriteQueueState{
+			items: []
+			head: 0
+			closed: false
+			closeErr: .None
+			notEmptyClosed: false
+			notFullClosed: false
+		})
+		notEmpty: Channel[Unit].New(1)
+		notFull: Channel[Unit].New(1)
+		maxItems: maxItems
+	}
+}
+
+enum PushStep {
+	Pushed
+	Wait
+	FullDrop
+	Closed(SmuxError)
+}
+
+fun WriteQueuePush(q: ^WriteQueue, raw: List[U8], blockIfFull: Bool) -> Unit ! SmuxError {
+	for true {
+		let step: PushStep = (*q).mu.With((st) => {
+			if (*st).closed {
+				let err = (*st).closeErr ?? SmuxError.New(.SessionClosed, "smux: session closed")
+				return PushStep.Closed(err)
+			}
+			let queued = (*st).items.Len() - (*st).head
+			if queued >= (*q).maxItems {
+				if !blockIfFull {
+					return PushStep.FullDrop
+				}
+				return PushStep.Wait
+			}
+			(*st).items.Push(raw)
+			PushStep.Pushed
+		})
+		match step {
+			.Pushed => {
+				_ = (*q).notEmpty.TrySend(.())
+				return .Ok(.())
+			}
+			.FullDrop => return .Err(SmuxError.New(.BufferOverflow, "smux: write queue full"))
+			.Closed(err) => return .Err(err)
+			.Wait => {
+				_ = <-(*q).notFull
+			}
+		}
+	}
+	.Ok(.())
+}
+
+enum PopStep {
+	Item(List[U8])
+	Empty
+	Closed
+}
+
+fun WriteQueueTryPop(q: ^WriteQueue) -> PopStep {
+	let res: PopStep = (*q).mu.With((st) => {
+		let avail = (*st).items.Len() - (*st).head
+		if avail > 0 {
+			let item = (*st).items[(*st).head]
+			(*st).head += 1
+			if (*st).head >= (*st).items.Len() {
+				(*st).items.Clear()
+				(*st).head = 0
+			} else if (*st).head >= 64 && (*st).head * 2 >= (*st).items.Len() {
+				let rem = (*st).items.Len() - (*st).head
+				let next = List[List[U8]].WithCapacity(rem)
+				var i = (*st).head
+				for i < (*st).items.Len() {
+					next.Push((*st).items[i])
+					i += 1
+				}
+				(*st).items = next
+				(*st).head = 0
+			}
+			return PopStep.Item(item)
+		}
+		if (*st).closed {
+			return PopStep.Closed
+		}
+		PopStep.Empty
+	})
+	match res {
+		.Item(_) => {
+			_ = (*q).notFull.TrySend(.())
+		}
+		_ => {}
+	}
+	res
+}
+
+fun WriteQueuePop(q: ^WriteQueue) -> ?List[U8] {
+	for true {
+		match WriteQueueTryPop(q) {
+			.Item(raw) => return .Some(raw)
+			.Closed => return .None
+			.Empty => {
+				_ = <-(*q).notEmpty
+			}
+		}
+	}
+	.None
+}
+
+fun WriteQueueClose(q: ^WriteQueue, err: SmuxError) {
+	(*q).mu.With((st) => {
+		(*st).closed = true
+		if (*st).closeErr == .None {
+			(*st).closeErr = .Some(err)
+		}
+		if !(*st).notEmptyClosed {
+			(*st).notEmptyClosed = true
+			var ch = (*q).notEmpty
+			ch.Close()
+		}
+		if !(*st).notFullClosed {
+			(*st).notFullClosed = true
+			var ch = (*q).notFull
+			ch.Close()
+		}
+	})
+}
+
+struct AcceptQueueState {
+	items: List[SmuxStream]
+	head: I64
+	closed: Bool
+	closeErr: ?SmuxError
+	notEmptyClosed: Bool
+}
+
+struct AcceptQueue {
+	mu: Mutex[AcceptQueueState]
+	notEmpty: Channel[Unit]
+	maxItems: I64
+}
+
+fun NewAcceptQueue(maxItems: I64) -> ^AcceptQueue {
+	box AcceptQueue{
+		mu: Mutex[AcceptQueueState].New(AcceptQueueState{
+			items: []
+			head: 0
+			closed: false
+			closeErr: .None
+			notEmptyClosed: false
+		})
+		notEmpty: Channel[Unit].New(1)
+		maxItems: maxItems
+	}
+}
+
+fun AcceptQueuePush(q: ^AcceptQueue, s: SmuxStream) -> Bool {
+	let ok: Bool = (*q).mu.With((st) => {
+		if (*st).closed {
+			return false
+		}
+		let queued = (*st).items.Len() - (*st).head
+		if queued >= (*q).maxItems {
+			return false
+		}
+		(*st).items.Push(s)
+		true
+	})
+	if ok {
+		_ = (*q).notEmpty.TrySend(.())
+	}
+	ok
+}
+
+enum AcceptPopStep {
+	Item(SmuxStream)
+	Wait
+	Closed(SmuxError)
+}
+
+fun AcceptQueuePop(q: ^AcceptQueue) -> SmuxStream ! SmuxError {
+	for true {
+		let step: AcceptPopStep = (*q).mu.With((st) => {
+			if (*st).head < (*st).items.Len() {
+				let item = (*st).items[(*st).head]
+				(*st).head += 1
+				if (*st).head >= (*st).items.Len() {
+					(*st).items.Clear()
+					(*st).head = 0
+				} else if (*st).head >= 32 && (*st).head * 2 >= (*st).items.Len() {
+					let rem = (*st).items.Len() - (*st).head
+					let next = List[SmuxStream].WithCapacity(rem)
+					var i = (*st).head
+					for i < (*st).items.Len() {
+						next.Push((*st).items[i])
+						i += 1
+					}
+					(*st).items = next
+					(*st).head = 0
+				}
+				return AcceptPopStep.Item(item)
+			}
+			if (*st).closed {
+				let err = (*st).closeErr ?? SmuxError.New(.SessionClosed, "smux: session closed")
+				return AcceptPopStep.Closed(err)
+			}
+			AcceptPopStep.Wait
+		})
+		match step {
+			.Item(s) => return .Ok(s)
+			.Closed(err) => return .Err(err)
+			.Wait => {
+				_ = <-(*q).notEmpty
+			}
+		}
+	}
+	.Err(SmuxError.New(.SessionClosed, "smux: session closed"))
+}
+
+fun AcceptQueueClose(q: ^AcceptQueue, err: SmuxError) {
+	(*q).mu.With((st) => {
+		(*st).closed = true
+		if (*st).closeErr == .None {
+			(*st).closeErr = .Some(err)
+		}
+		if !(*st).notEmptyClosed {
+			(*st).notEmptyClosed = true
+			var ch = (*q).notEmpty
+			ch.Close()
+		}
+	})
+}
+
+struct SessionMapState {
+	nextStreamId: U32
+	streams: Map[U32, ^StreamInner]
+	closed: Bool
+	closeErr: ?SmuxError
+	doneClosed: Bool
+	bucketNotifyClosed: Bool
+}
+
+struct SessionInner {
+	config: SmuxConfig
+	isClient: Bool
+	mu: Mutex[SessionMapState]
+	writeQ: ^WriteQueue
+	acceptQ: ^AcceptQueue
+	doneCh: Channel[Unit]
+	bucketNotify: Channel[Unit]
+	closed: atomic.Bool
+	lastRecvNs: atomic.I64
+	lastSendNs: atomic.I64
+	bucket: atomic.I64
+	transportCloseFn: () -> Unit
+	nopSent: atomic.I64
+	nopRecv: atomic.I64
+	updSent: atomic.I64
+	updRecv: atomic.I64
+}
+
+fun SessionEnqueueWrite(sess: ^SessionInner, raw: List[U8], blockIfFull: Bool) -> Unit ! SmuxError {
+	WriteQueuePush((*sess).writeQ, raw, blockIfFull)
+}
+
+fun SessionRemoveStream(sess: ^SessionInner, sid: U32) {
+	(*sess).mu.With((st) => {
+		_ = (*st).streams.Delete(sid)
+	})
+}
+
+fun SessionNotifyBucket(sess: ^SessionInner) {
+	_ = (*sess).bucketNotify.TrySend(.())
+}
+
+fun CloseSessionWithError(sess: ^SessionInner, err: SmuxError) {
+	let alreadyClosed = (*sess).closed.Swap(true)
+	let streamsToClose: List[^StreamInner] = (*sess).mu.With((st) => {
+		(*st).closed = true
+		if (*st).closeErr == .None {
+			(*st).closeErr = .Some(err)
+		}
+		if !(*st).doneClosed {
+			(*st).doneClosed = true
+			var ch = (*sess).doneCh
+			ch.Close()
+		}
+		if !(*st).bucketNotifyClosed {
+			(*st).bucketNotifyClosed = true
+			var ch = (*sess).bucketNotify
+			ch.Close()
+		}
+		let vals = (*st).streams.Values()
+		(*st).streams.Clear()
+		vals
+	})
+	WriteQueueClose((*sess).writeQ, err)
+	AcceptQueueClose((*sess).acceptQ, err)
+	for s in streamsToClose {
+		StreamMarkSessionClosed(s, err)
+	}
+	if !alreadyClosed {
+		let closeFn = (*sess).transportCloseFn
+		closeFn()
+	}
+}
+
+fun HandleIncomingFrame(sess: ^SessionInner, hdr: FrameHeader, payload: Slice[U8]) -> Unit ! SmuxError {
+	if hdr.ver != (*sess).config.version {
+		return .Err(SmuxError.New(.InvalidVersion, "smux: peer protocol version mismatch"))
+	}
+	(*sess).lastRecvNs.Store(time.NowNanos())
+
+	if hdr.cmd == CMD_NOP {
+		_ = (*sess).nopRecv.FetchAdd(1)
+		return .Ok(.())
+	}
+
+	if hdr.cmd == CMD_SYN {
+		let sid = hdr.sid
+		let initialWin = (*sess).config.maxStreamBuffer as U32
+		let created: ?^StreamInner = (*sess).mu.With((st) => {
+			if (*st).closed {
+				return .None
+			}
+			if (*st).streams.Has(sid) {
+				return .None
+			}
+			let s = NewStreamInner(sid, sess, initialWin)
+			(*st).streams.Set(sid, s)
+			.Some(s)
+		})
+		if let .Some(streamInner) = created {
+			if (*sess).config.version == VERSION_V2 {
+				let updBytes = EncodeUpdPayload(UpdPayload{ consumed: 0u32; window: initialWin })
+				match EncodeWireFrame(VERSION_V2, CMD_UPD, sid, updBytes.AsSlice()) {
+					.Ok(raw) => {
+						match SessionEnqueueWrite(sess, raw, false) {
+							.Ok(_) => {
+								_ = (*sess).updSent.FetchAdd(1)
+							}
+							.Err(_) => {}
+						}
+					}
+					.Err(_) => {}
+				}
+			}
+			if !AcceptQueuePush((*sess).acceptQ, SmuxStream{ inner: streamInner }) {
+				// Accept backlog full or session closing: send FIN and drop stream cleanly.
+				SessionRemoveStream(sess, sid)
+				StreamMarkSessionClosed(streamInner, SmuxError.New(.BufferOverflow, "smux: accept backlog full"))
+				match EncodeWireFrame((*sess).config.version, CMD_FIN, sid, b"") {
+					.Ok(raw) => {
+						_ = SessionEnqueueWrite(sess, raw, false)
+					}
+					.Err(_) => {}
+				}
+			}
+		}
+		return .Ok(.())
+	}
+
+	if hdr.cmd == CMD_FIN {
+		let streamOpt: ?^StreamInner = (*sess).mu.With((st) => (*st).streams.Get(hdr.sid))
+		if let .Some(s) = streamOpt {
+			if StreamMarkRemoteFin(s) {
+				SessionRemoveStream(sess, hdr.sid)
+			}
+		}
+		return .Ok(.())
+	}
+
+	if hdr.cmd == CMD_PSH {
+		let streamOpt: ?^StreamInner = (*sess).mu.With((st) => (*st).streams.Get(hdr.sid))
+		if let .Some(s) = streamOpt {
+			StreamPushData(s, payload)
+		}
+		return .Ok(.())
+	}
+
+	if hdr.cmd == CMD_UPD {
+		let upd = try DecodeUpdPayload(payload)
+		_ = (*sess).updRecv.FetchAdd(1)
+		let streamOpt: ?^StreamInner = (*sess).mu.With((st) => (*st).streams.Get(hdr.sid))
+		if let .Some(s) = streamOpt {
+			StreamApplyUpd(s, upd.consumed, upd.window)
+		}
+		return .Ok(.())
+	}
+
+	.Err(SmuxError.New(.InvalidCommand, "smux: unknown frame command"))
+}
+
+fun ProcessReadBuffer(sess: ^SessionInner, buf: List[U8], var pos: I64) -> I64 ! SmuxError {
+	for true {
+		let avail = buf.Len() - pos
+		if avail < HEADER_SIZE {
+			break
+		}
+		let hdr = try DecodeHeader(buf.AsSlice()[pos..pos + HEADER_SIZE])
+		let payloadLen = hdr.length as I64
+		let totalLen = HEADER_SIZE + payloadLen
+		if avail < totalLen {
+			break
+		}
+		let payload = buf.AsSlice()[pos + HEADER_SIZE..pos + totalLen]
+		pos += totalLen
+		try HandleIncomingFrame(sess, hdr, payload)
+	}
+	if pos == buf.Len() {
+		buf.Clear()
+		return .Ok(0)
+	}
+	if pos >= 4096 && pos * 2 >= buf.Len() {
+		let rem = buf.Len() - pos
+		var i: I64 = 0
+		for i < rem {
+			buf.Set(i, buf[pos + i])
+			i += 1
+		}
+		for buf.Len() > rem {
+			_ = buf.Pop()
+		}
+		return .Ok(0)
+	}
+	.Ok(pos)
+}
+
+fun WriteAllTcp(var tcp: net.TcpStream, data: Slice[U8]) -> Unit ! io.IoError {
+	let total = data.Len()
+	var off: I64 = 0
+	for off < total {
+		match tcp.Write(data[off..total]) {
+			.Ok(n) => {
+				if n <= 0 {
+					return .Err(io.IoError.New(.WriteZero, "smux: tcp closed during write"))
+				}
+				off += n
+			}
+			.Err(e) => {
+				if e.kind == .Interrupted {
+					continue
+				}
+				return .Err(e)
+			}
+		}
+	}
+	.Ok(.())
+}
+
+fun WriteAllTls(var ts: tls.TlsStream, data: Slice[U8]) -> Unit ! io.IoError {
+	let total = data.Len()
+	var off: I64 = 0
+	for off < total {
+		match ts.Write(data[off..total]) {
+			.Ok(n) => {
+				if n <= 0 {
+					return .Err(io.IoError.New(.WriteZero, "smux: tls closed during write"))
+				}
+				off += n
+			}
+			.Err(e) => {
+				if e.kind == .Interrupted {
+					continue
+				}
+				return .Err(e)
+			}
+		}
+	}
+	.Ok(.())
+}
+
+fun RunPlainReader(sess: ^SessionInner, tcp0: net.TcpStream) {
+	var tcp = tcp0
+	let buf = List[U8].WithCapacity(READ_CHUNK_BYTES)
+	var pos: I64 = 0
+	for !(*sess).closed.Load() {
+		if (*sess).config.version == VERSION_V1 && (*sess).bucket.Load() <= 0 {
+			_ = (*sess).bucketNotify.RecvTimeoutMs(10)
+			continue
+		}
+		match tcp.Read(buf, READ_CHUNK_BYTES) {
+			.Ok(n) => {
+				if n == 0 {
+					CloseSessionWithError(sess, SmuxError.New(.SessionClosed, "smux: transport EOF"))
+					return
+				}
+				match ProcessReadBuffer(sess, buf, var pos) {
+					.Ok(nextPos) => {
+						pos = nextPos
+					}
+					.Err(err) => {
+						CloseSessionWithError(sess, err)
+						return
+					}
+				}
+			}
+			.Err(e) => {
+				if e.kind == .Interrupted || e.kind == .TimedOut {
+					continue
+				}
+				CloseSessionWithError(sess, SmuxError.FromIoError(e))
+				return
+			}
+		}
+	}
+}
+
+fun RunPlainWriter(sess: ^SessionInner, tcp0: net.TcpStream) {
+	var tcp = tcp0
+	for true {
+		match WriteQueuePop((*sess).writeQ) {
+			.None => return
+			.Some(raw) => {
+				if raw.Len() == 0 {
+					continue
+				}
+				match WriteAllTcp(var tcp, raw.AsSlice()) {
+					.Ok(_) => {
+						(*sess).lastSendNs.Store(time.NowNanos())
+					}
+					.Err(e) => {
+						CloseSessionWithError(sess, SmuxError.FromIoError(e))
+						return
+					}
+				}
+			}
+		}
+	}
+}
+
+fun RunCustomReader(sess: ^SessionInner, custom: SmuxCustomTransport) {
+	let readFn = custom.readInto
+	let buf = List[U8].WithCapacity(READ_CHUNK_BYTES)
+	var pos: I64 = 0
+	for !(*sess).closed.Load() {
+		if (*sess).config.version == VERSION_V1 && (*sess).bucket.Load() <= 0 {
+			_ = (*sess).bucketNotify.RecvTimeoutMs(10)
+			continue
+		}
+		match readFn(buf, READ_CHUNK_BYTES) {
+			.Ok(n) => {
+				if n == 0 {
+					CloseSessionWithError(sess, SmuxError.New(.SessionClosed, "smux: transport EOF"))
+					return
+				}
+				match ProcessReadBuffer(sess, buf, var pos) {
+					.Ok(nextPos) => {
+						pos = nextPos
+					}
+					.Err(err) => {
+						CloseSessionWithError(sess, err)
+						return
+					}
+				}
+			}
+			.Err(e) => {
+				if e.kind == .Interrupted || e.kind == .TimedOut {
+					continue
+				}
+				CloseSessionWithError(sess, SmuxError.FromIoError(e))
+				return
+			}
+		}
+	}
+}
+
+fun RunCustomWriter(sess: ^SessionInner, custom: SmuxCustomTransport) {
+	let writeFn = custom.writeAll
+	for true {
+		match WriteQueuePop((*sess).writeQ) {
+			.None => return
+			.Some(raw) => {
+				if raw.Len() == 0 {
+					continue
+				}
+				match writeFn(raw.AsSlice()) {
+					.Ok(_) => {
+						(*sess).lastSendNs.Store(time.NowNanos())
+					}
+					.Err(e) => {
+						CloseSessionWithError(sess, SmuxError.FromIoError(e))
+						return
+					}
+				}
+			}
+		}
+	}
+}
+
+fun RunTlsLoop(sess: ^SessionInner, ts0: tls.TlsStream) {
+	var ts = ts0
+	let pollMs: I64 = if BuildTarget.OS == .Windows { 20 } else { 5 }
+	ts.SetReadTimeout(time.Duration.FromMillis(pollMs))
+	let buf = List[U8].WithCapacity(READ_CHUNK_BYTES)
+	var pos: I64 = 0
+	for !(*sess).closed.Load() {
+		// Drain all pending outbound frames first.
+		var writeFailed = false
+		for true {
+			match WriteQueueTryPop((*sess).writeQ) {
+				.Item(raw) => {
+					if raw.Len() > 0 {
+						match WriteAllTls(var ts, raw.AsSlice()) {
+							.Ok(_) => {
+								(*sess).lastSendNs.Store(time.NowNanos())
+							}
+							.Err(e) => {
+								CloseSessionWithError(sess, SmuxError.FromIoError(e))
+								writeFailed = true
+								break
+							}
+						}
+					}
+				}
+				.Empty => break
+				.Closed => {
+					writeFailed = true
+					break
+				}
+			}
+		}
+		if writeFailed || (*sess).closed.Load() {
+			break
+		}
+		if (*sess).config.version == VERSION_V1 && (*sess).bucket.Load() <= 0 {
+			_ = (*sess).bucketNotify.RecvTimeoutMs(pollMs)
+			continue
+		}
+		match ts.Read(buf, READ_CHUNK_BYTES) {
+			.Ok(n) => {
+				if n == 0 {
+					CloseSessionWithError(sess, SmuxError.New(.SessionClosed, "smux: transport EOF"))
+					break
+				}
+				match ProcessReadBuffer(sess, buf, var pos) {
+					.Ok(nextPos) => {
+						pos = nextPos
+					}
+					.Err(err) => {
+						CloseSessionWithError(sess, err)
+						break
+					}
+				}
+			}
+			.Err(e) => {
+				if e.kind == .Interrupted || e.kind == .TimedOut {
+					continue
+				}
+				CloseSessionWithError(sess, SmuxError.FromIoError(e))
+				break
+			}
+		}
+	}
+	ts.Close()
+}
+
+fun RunKeepAlive(sess: ^SessionInner) {
+	let intervalMs = (*sess).config.keepAliveIntervalMs
+	let timeoutMs = (*sess).config.keepAliveTimeoutMs
+	let intervalNs = intervalMs * 1000000
+	let timeoutNs = timeoutMs * 1000000
+	var tickMs = intervalMs / 2
+	if timeoutMs / 4 < tickMs {
+		tickMs = timeoutMs / 4
+	}
+	if tickMs < 5 {
+		tickMs = 5
+	}
+	if tickMs > 250 {
+		tickMs = 250
+	}
+
+	for !(*sess).closed.Load() {
+		match (*sess).doneCh.RecvTimeoutMs(tickMs) {
+			.Closed => return
+			.Ok(_) => return
+			.Empty => {}
+		}
+		if (*sess).closed.Load() {
+			return
+		}
+		let now = time.NowNanos()
+		if now - (*sess).lastRecvNs.Load() >= timeoutNs {
+			CloseSessionWithError(sess, SmuxError.New(.Timeout, "smux: keepalive timeout"))
+			return
+		}
+		if now - (*sess).lastSendNs.Load() >= intervalNs {
+			match EncodeWireFrame((*sess).config.version, CMD_NOP, 0u32, b"") {
+				.Ok(raw) => {
+					match SessionEnqueueWrite(sess, raw, false) {
+						.Ok(_) => {
+							_ = (*sess).nopSent.FetchAdd(1)
+							(*sess).lastSendNs.Store(now)
+						}
+						.Err(_) => {}
+					}
+				}
+				.Err(_) => {}
+			}
+		}
+	}
+}
+
+/// A multiplexed `smux` session over a `SmuxTransport` (client or server).
+pub struct SmuxSession {
+	inner: ^SessionInner
+}
+
+def SmuxSession {
+	fun New(transport: SmuxTransport, config: SmuxConfig, isClient: Bool) -> SmuxSession ! SmuxError {
+		try config.Validate()
+		let now = time.NowNanos()
+		let closeFn: () -> Unit = match transport {
+			.Plain(tcp0) => {
+				let t = tcp0
+				() => {
+					var tc = t
+					tc.Close()
+				}
+			}
+			.Tls(_) => () => {}
+			.Custom(c) => c.close
+		}
+		let inner = box SessionInner{
+			config: config
+			isClient: isClient
+			mu: Mutex[SessionMapState].New(SessionMapState{
+				nextStreamId: if isClient { 1u32 } else { 2u32 }
+				streams: Map[U32, ^StreamInner].New()
+				closed: false
+				closeErr: .None
+				doneClosed: false
+				bucketNotifyClosed: false
+			})
+			writeQ: NewWriteQueue(WRITE_QUEUE_MAX_ITEMS)
+			acceptQ: NewAcceptQueue(config.acceptBacklog)
+			doneCh: Channel[Unit].New(0)
+			bucketNotify: Channel[Unit].New(1)
+			closed: atomic.Bool.New(false)
+			lastRecvNs: atomic.I64.New(now)
+			lastSendNs: atomic.I64.New(now)
+			bucket: atomic.I64.New(config.maxReceiveBuffer)
+			transportCloseFn: closeFn
+			nopSent: atomic.I64.New(0)
+			nopRecv: atomic.I64.New(0)
+			updSent: atomic.I64.New(0)
+			updRecv: atomic.I64.New(0)
+		}
+
+		match transport {
+			.Plain(tcp) => {
+				_ = spawn { RunPlainReader(inner, tcp) }
+				_ = spawn { RunPlainWriter(inner, tcp) }
+			}
+			.Custom(custom) => {
+				_ = spawn { RunCustomReader(inner, custom) }
+				_ = spawn { RunCustomWriter(inner, custom) }
+			}
+			.Tls(ts) => {
+				_ = spawn { RunTlsLoop(inner, ts) }
+			}
+		}
+
+		if !config.keepAliveDisabled {
+			_ = spawn { RunKeepAlive(inner) }
+		}
+
+		.Ok(SmuxSession{ inner: inner })
+	}
+
+	/// Creates a client-side `SmuxSession` (allocates odd stream IDs: 1, 3, 5, ...).
+	pub fun Client(transport: SmuxTransport, config: SmuxConfig) -> SmuxSession ! SmuxError {
+		SmuxSession.New(transport, config, true)
+	}
+
+	/// Creates a server-side `SmuxSession` (allocates even stream IDs: 2, 4, 6, ...).
+	pub fun Server(transport: SmuxTransport, config: SmuxConfig) -> SmuxSession ! SmuxError {
+		SmuxSession.New(transport, config, false)
+	}
+
+	/// Opens a new outgoing multiplexed stream by sending `CMD_SYN`.
+	pub fun OpenStream(self) -> SmuxStream ! SmuxError {
+		let inner = self.inner
+		let initialWin = (*inner).config.maxStreamBuffer as U32
+		let created: ^StreamInner ! SmuxError = (*inner).mu.With((st) => {
+			if (*st).closed {
+				let err = (*st).closeErr ?? SmuxError.New(.SessionClosed, "smux: session closed")
+				return .Err(err)
+			}
+			let sid = (*st).nextStreamId
+			if sid == 0u32 {
+				return .Err(SmuxError.New(.SessionClosed, "smux: stream ID space exhausted"))
+			}
+			let nextSid = WrappingAddU32(sid, 2)
+			(*st).nextStreamId = nextSid
+			let s = NewStreamInner(sid, inner, initialWin)
+			(*st).streams.Set(sid, s)
+			.Ok(s)
+		})
+		let streamInner = try created
+		let synRaw = try EncodeWireFrame((*inner).config.version, CMD_SYN, (*streamInner).id, b"")
+		match SessionEnqueueWrite(inner, synRaw, true) {
+			.Ok(_) => .Ok(SmuxStream{ inner: streamInner })
+			.Err(e) => {
+				SessionRemoveStream(inner, (*streamInner).id)
+				StreamMarkSessionClosed(streamInner, e)
+				.Err(e)
+			}
+		}
+	}
+
+	/// Blocks until the remote peer opens a stream via `CMD_SYN`, or returns an error when closed.
+	pub fun AcceptStream(self) -> SmuxStream ! SmuxError {
+		AcceptQueuePop((*self.inner).acceptQ)
+	}
+
+	/// Returns the number of currently active streams in this session.
+	pub fun NumStreams(self) -> I64 {
+		(*self.inner).mu.With((st) => (*st).streams.Len())
+	}
+
+	/// Returns `true` if this session is closed.
+	pub fun IsClosed(self) -> Bool {
+		(*self.inner).closed.Load()
+	}
+
+	/// Returns the protocol version configured for this session (`1` or `2`).
+	pub fun Version(self) -> U8 {
+		(*self.inner).config.version
+	}
+
+	/// Returns `true` if this session was created as a client.
+	pub fun IsClient(self) -> Bool {
+		(*self.inner).isClient
+	}
+
+	/// Returns the terminal error that closed this session, if any.
+	pub fun LastError(self) -> ?SmuxError {
+		(*self.inner).mu.With((st) => (*st).closeErr)
+	}
+
+	/// Returns the total number of `CMD_NOP` keepalive frames sent.
+	pub fun NopSentCount(self) -> I64 {
+		(*self.inner).nopSent.Load()
+	}
+
+	/// Returns the total number of `CMD_NOP` keepalive frames received.
+	pub fun NopRecvCount(self) -> I64 {
+		(*self.inner).nopRecv.Load()
+	}
+
+	/// Returns the total number of v2 `CMD_UPD` frames sent.
+	pub fun UpdSentCount(self) -> I64 {
+		(*self.inner).updSent.Load()
+	}
+
+	/// Returns the total number of v2 `CMD_UPD` frames received.
+	pub fun UpdRecvCount(self) -> I64 {
+		(*self.inner).updRecv.Load()
+	}
+}
+
+def SmuxSession: Close {
+	/// Closes this session, all active streams, and the underlying transport (idempotent).
+	pub fun Close(var self) {
+		CloseSessionWithError(self.inner, SmuxError.New(.SessionClosed, "smux: session closed"))
+	}
+}

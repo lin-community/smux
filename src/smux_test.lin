@@ -1,0 +1,626 @@
+//! Unit and integration tests for `smux` v1/v2 wire format, concurrency, flow control, and keepalive.
+
+import core.atomic
+import std.io
+import std.net
+import std.sync
+import std.testing
+import std.time
+
+fun MakeTcpPair() -> struct(net.TcpStream, net.TcpStream) ! io.IoError {
+	let ip = match net.IpAddr.Parse("127.0.0.1") {
+		.Some(a) => a
+		.None => return .Err(io.IoError.New(.InvalidInput, "failed to parse loopback IP"))
+	}
+	let listenAddr = net.SocketAddr.New(ip, 0u16)
+	let listener = try net.TcpListener.Listen(listenAddr)
+	let boundAddr = try listener.LocalAddr()
+	let acceptCh = Channel[net.TcpStream ! io.IoError].New(1)
+	_ = spawn {
+		var l = listener
+		let res = l.Accept()
+		l.Close()
+		match res {
+			.Ok(stream) => {
+				_ = acceptCh.TrySend(.Ok(stream))
+			}
+			.Err(e) => {
+				_ = acceptCh.TrySend(.Err(e))
+			}
+		}
+	}
+	let client = try net.TcpStream.Connect(boundAddr)
+	let serverRes = match <-acceptCh {
+		.Some(r) => r
+		.None => return .Err(io.IoError.New(.Other, "accept channel closed"))
+	}
+	let server = try serverRes
+	.Ok(.(client, server))
+}
+
+struct PipeBuf {
+	data: List[U8]
+	head: I64
+	closed: Bool
+	notifyClosed: Bool
+}
+
+struct HalfPipe {
+	mu: Mutex[PipeBuf]
+	notify: Channel[Unit]
+}
+
+fun NewHalfPipe() -> ^HalfPipe {
+	box HalfPipe{
+		mu: Mutex[PipeBuf].New(PipeBuf{
+			data: []
+			head: 0
+			closed: false
+			notifyClosed: false
+		})
+		notify: Channel[Unit].New(1)
+	}
+}
+
+fun HalfPipeWrite(p: ^HalfPipe, src: Slice[U8]) -> Unit ! io.IoError {
+	let copyBuf = List[U8].WithCapacity(src.Len())
+	if src.Len() > 0 {
+		copyBuf.AppendSlice(src)
+	}
+	let ok: Bool = (*p).mu.With((st) => {
+		if (*st).closed {
+			return false
+		}
+		(*st).data.AppendSlice(copyBuf.AsSlice())
+		true
+	})
+	if !ok {
+		return .Err(io.IoError.New(.BrokenPipe, "pipe closed"))
+	}
+	_ = (*p).notify.TrySend(.())
+	.Ok(.())
+}
+
+fun HalfPipeRead(p: ^HalfPipe, dst: List[U8], max: I64) -> I64 ! io.IoError {
+	if max < 0 {
+		return .Err(io.IoError.New(.InvalidInput, "negative read"))
+	}
+	if max == 0 {
+		return .Ok(0)
+	}
+	for true {
+		let got: I64 = (*p).mu.With((st) => {
+			let avail = (*st).data.Len() - (*st).head
+			if avail > 0 {
+				let take = if max < avail { max } else { avail }
+				dst.AppendSlice((*st).data.AsSlice()[(*st).head..(*st).head + take])
+				(*st).head += take
+				if (*st).head == (*st).data.Len() {
+					(*st).data.Clear()
+					(*st).head = 0
+				}
+				return take
+			}
+			if (*st).closed {
+				return 0
+			}
+			-1
+		})
+		if got >= 0 {
+			return .Ok(got)
+		}
+		_ = <-(*p).notify
+	}
+	.Ok(0)
+}
+
+fun HalfPipeClose(p: ^HalfPipe) {
+	(*p).mu.With((st) => {
+		(*st).closed = true
+		if !(*st).notifyClosed {
+			(*st).notifyClosed = true
+			var ch = (*p).notify
+			ch.Close()
+		}
+	})
+}
+
+fun MakeCustomPipePair() -> struct(SmuxTransport, SmuxTransport) {
+	let c2s = NewHalfPipe()
+	let s2c = NewHalfPipe()
+	let clientCustom = SmuxCustomTransport{
+		readInto: (buf, max) => HalfPipeRead(s2c, buf, max)
+		writeAll: (data) => HalfPipeWrite(c2s, data)
+		setReadTimeoutMs: (_) => {}
+		setWriteTimeoutMs: (_) => {}
+		close: () => {
+			HalfPipeClose(c2s)
+			HalfPipeClose(s2c)
+		}
+	}
+	let serverCustom = SmuxCustomTransport{
+		readInto: (buf, max) => HalfPipeRead(c2s, buf, max)
+		writeAll: (data) => HalfPipeWrite(s2c, data)
+		setReadTimeoutMs: (_) => {}
+		setWriteTimeoutMs: (_) => {}
+		close: () => {
+			HalfPipeClose(c2s)
+			HalfPipeClose(s2c)
+		}
+	}
+	.(SmuxTransport.FromCustom(clientCustom), SmuxTransport.FromCustom(serverCustom))
+}
+
+fun MakePattern(len: I64, seed: U8) -> List[U8] {
+	let out = List[U8].WithCapacity(len)
+	var i: I64 = 0
+	for i < len {
+		out.Push((i * 31 + seed as I64 * 17 & 0xff) as U8)
+		i += 1
+	}
+	out
+}
+
+fun AssertBytesEqual(t: ^testing.Test, actual: Slice[U8], expected: Slice[U8], label: String) {
+	t.Equal(actual.Len(), expected.Len(), label + ": length mismatch")
+	var i: I64 = 0
+	for i < expected.Len() {
+		if actual[i] != expected[i] {
+			t.Fail(label + ": byte mismatch at offset " + i.ToString() + " (got " +
+				actual[i].ToString() + ", want " + expected[i].ToString() + ")")
+			return
+		}
+		i += 1
+	}
+}
+
+@Test
+fun TestWireHeaderAlignmentV1AndV2(t: ^testing.Test) {
+	// v1 SYN sid=1 len=0
+	let h1 = EncodeHeader(FrameHeader{
+		ver: VERSION_V1
+		cmd: CMD_SYN
+		length: 0u16
+		sid: 1u32
+	})
+	let want1: Array[U8, 8] = [1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+	AssertBytesEqual(t, h1.AsSlice(), want1.AsSlice(), "v1 SYN header")
+	let d1 = t.AssertOk(DecodeHeader(h1.AsSlice()))
+	t.Assert(d1 == FrameHeader{
+		ver: VERSION_V1
+		cmd: CMD_SYN
+		length: 0u16
+		sid: 1u32
+	})
+
+	// v1 PSH len=0x1234 sid=0x01020304 (strict LE order)
+	let h2 = EncodeHeader(FrameHeader{
+		ver: VERSION_V1
+		cmd: CMD_PSH
+		length: 0x1234u16
+		sid: 0x01020304u32
+	})
+	let want2: Array[U8, 8] = [1u8, 2u8, 0x34u8, 0x12u8, 0x04u8, 0x03u8, 0x02u8, 0x01u8]
+	AssertBytesEqual(t, h2.AsSlice(), want2.AsSlice(), "v1 PSH header")
+	let d2 = t.AssertOk(DecodeHeader(h2.AsSlice()))
+	t.Equal(d2.ver, VERSION_V1)
+	t.Equal(d2.cmd, CMD_PSH)
+	t.Equal(d2.length, 0x1234u16)
+	t.Equal(d2.sid, 0x01020304u32)
+
+	// v2 FIN sid=0xdeadbeef len=0
+	let h3 = EncodeHeader(FrameHeader{
+		ver: VERSION_V2
+		cmd: CMD_FIN
+		length: 0u16
+		sid: 0xdeadbeefu32
+	})
+	let want3: Array[U8, 8] = [2u8, 1u8, 0u8, 0u8, 0xefu8, 0xbeu8, 0xadu8, 0xdeu8]
+	AssertBytesEqual(t, h3.AsSlice(), want3.AsSlice(), "v2 FIN header")
+
+	// v2 NOP sid=0 len=0
+	let h4 = EncodeHeader(FrameHeader{
+		ver: VERSION_V2
+		cmd: CMD_NOP
+		length: 0u16
+		sid: 0u32
+	})
+	let want4: Array[U8, 8] = [2u8, 3u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+	AssertBytesEqual(t, h4.AsSlice(), want4.AsSlice(), "v2 NOP header")
+
+	// v2 UPD sid=7 consumed=0x00010203 window=0x00040000 (16 bytes total)
+	let updFrame = Frame.NewUpd(7u32, 0x00010203u32, 0x00040000u32)
+	let updWire = t.AssertOk(updFrame.Encode())
+	let wantUpd: Array[U8, 16] = [
+		2u8, 4u8, 8u8, 0u8, 7u8, 0u8, 0u8, 0u8, 0x03u8, 0x02u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+		0x04u8, 0x00u8
+	]
+	AssertBytesEqual(t, updWire.AsSlice(), wantUpd.AsSlice(), "v2 UPD full wire frame")
+	let decodedUpdFrame = t.AssertOk(DecodeFrame(updWire.AsSlice()))
+	t.Equal(decodedUpdFrame.ver, VERSION_V2)
+	t.Equal(decodedUpdFrame.cmd, CMD_UPD)
+	t.Equal(decodedUpdFrame.sid, 7u32)
+	let decodedUpd = t.AssertOk(DecodeUpdPayload(decodedUpdFrame.data.AsSlice()))
+	t.Equal(decodedUpd.consumed, 0x00010203u32)
+	t.Equal(decodedUpd.window, 0x00040000u32)
+
+	// Negative wire validation checks
+	let badVer: Array[U8, 8] = [3u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+	let eVer = t.AssertErr(DecodeHeader(badVer.AsSlice()))
+	t.Assert(eVer.kind == .InvalidVersion)
+
+	let badCmd: Array[U8, 8] = [2u8, 5u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+	let eCmd = t.AssertErr(DecodeHeader(badCmd.AsSlice()))
+	t.Assert(eCmd.kind == .InvalidCommand)
+
+	let v1Upd: Array[U8, 8] = [1u8, 4u8, 8u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+	let eV1Upd = t.AssertErr(DecodeHeader(v1Upd.AsSlice()))
+	t.Assert(eV1Upd.kind == .InvalidCommand)
+
+	let badUpdLen: Array[U8, 8] = [2u8, 4u8, 4u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+	let eUpdLen = t.AssertErr(DecodeHeader(badUpdLen.AsSlice()))
+	t.Assert(eUpdLen.kind == .InvalidFrame)
+
+	let shortHdr: Array[U8, 4] = [2u8, 0u8, 0u8, 0u8]
+	let eShort = t.AssertErr(DecodeHeader(shortHdr.AsSlice()))
+	t.Assert(eShort.kind == .InvalidFrame)
+}
+
+@Test
+fun TestConfigValidation(t: ^testing.Test) {
+	_ = t.AssertOk(SmuxConfig.Default().Validate())
+	_ = t.AssertOk(SmuxConfig.DefaultV1().Validate())
+	_ = t.AssertOk(SmuxConfig.DefaultV2().Validate())
+
+	let badVer = SmuxConfig{ version: 0u8 }
+	t.Assert(t.AssertErr(badVer.Validate()).kind == .InvalidConfig)
+
+	let badTimeout = SmuxConfig{ keepAliveIntervalMs: 100; keepAliveTimeoutMs: 100 }
+	t.Assert(t.AssertErr(badTimeout.Validate()).kind == .InvalidConfig)
+
+	let badFrame = SmuxConfig{ maxFrameSize: 70000 }
+	t.Assert(t.AssertErr(badFrame.Validate()).kind == .InvalidConfig)
+
+	let badBuf = SmuxConfig{ maxReceiveBuffer: 1024; maxStreamBuffer: 2048 }
+	t.Assert(t.AssertErr(badBuf.Validate()).kind == .InvalidConfig)
+}
+
+@Test
+fun TestStreamIoReaderWriterContract(t: ^testing.Test) {
+	let pipes = MakeCustomPipePair()
+	let cfg = SmuxConfig{ version: VERSION_V2; keepAliveDisabled: true }
+	var client = t.AssertOk(Client(pipes.0, cfg))
+	var server = t.AssertOk(Server(pipes.1, cfg))
+	defer client.Close()
+	defer server.Close()
+
+	var cStream = t.AssertOk(client.OpenStream())
+	var sStream = t.AssertOk(server.AcceptStream())
+	defer cStream.Close()
+	defer sStream.Close()
+
+	// Reader contract: max < 0 -> InvalidInput, max == 0 -> Ok(0)
+	let buf: List[U8] = []
+	let negErr = t.AssertErr(sStream.Read(buf, -5))
+	t.Assert(negErr.kind == .InvalidInput)
+	let zeroRead = t.AssertOk(sStream.Read(buf, 0))
+	t.Equal(zeroRead, 0)
+
+	// Writer contract: empty slice -> Ok(0)
+	let zeroWrite = t.AssertOk(cStream.Write(b""))
+	t.Equal(zeroWrite, 0)
+
+	// std.io generic helpers (WriteAll, ReadExact, ReadAll)
+	_ = t.AssertOk(io.WriteAll[SmuxStream](var cStream, b"hello-smux-io"))
+	_ = t.AssertOk(cStream.CloseWrite())
+
+	let first5: List[U8] = []
+	_ = t.AssertOk(io.ReadExact[SmuxStream](var sStream, first5, 5))
+	t.Equal(String.FromBytes(first5.AsSlice()), "hello")
+
+	// max == 0 must not advance buffered stream
+	let zeroAfter = t.AssertOk(sStream.Read(first5, 0))
+	t.Equal(zeroAfter, 0)
+
+	let rest = t.AssertOk(io.ReadAll[SmuxStream](var sStream))
+	t.Equal(String.FromBytes(rest.AsSlice()), "-smux-io")
+}
+
+@Test
+fun TestConcurrent32StreamsEchoAndHalfCloseV2(t: ^testing.Test) {
+	let pair = t.AssertOk(MakeTcpPair())
+	let cfg = SmuxConfig{
+		version: VERSION_V2
+		keepAliveDisabled: true
+		maxFrameSize: 1024
+		maxReceiveBuffer: 2097152
+		maxStreamBuffer: 65536
+		acceptBacklog: 128
+	}
+	var client = t.AssertOk(Client(SmuxTransport.FromTcp(pair.0), cfg))
+	var server = t.AssertOk(Server(SmuxTransport.FromTcp(pair.1), cfg))
+	defer client.Close()
+	defer server.Close()
+
+	let numStreams: I64 = 32
+	let serverErrors = Channel[String].New(numStreams * 2)
+	let serverWg = sync.WaitGroup.New()
+	serverWg.Add(numStreams)
+
+	// Server accept loop: spawns an echo handler per stream exercising FIN half-close.
+	let acceptDone = Channel[Unit].New(1)
+	_ = spawn {
+		var accepted: I64 = 0
+		for accepted < numStreams {
+			match server.AcceptStream() {
+				.Ok(stream0) => {
+					accepted += 1
+					_ = spawn {
+						defer serverWg.Done()
+						var st = stream0
+						// 1) Read all client bytes until client sends CMD_FIN (EOF).
+						let req = match io.ReadAll[SmuxStream](var st) {
+							.Ok(b) => b
+							.Err(e) => {
+								_ = serverErrors.TrySend("server read failed: " + e.ToString())
+								st.Close()
+								return
+							}
+						}
+						// 2) Client has half-closed its write side; server STILL writes back!
+						let reply = List[U8].WithCapacity(req.Len() + 4)
+						reply.AppendSlice(b"ACK:")
+						reply.AppendSlice(req.AsSlice())
+						match io.WriteAll[SmuxStream](var st, reply.AsSlice()) {
+							.Ok(_) => {}
+							.Err(e) => {
+								_ = serverErrors.TrySend("server write failed: " + e.ToString())
+								st.Close()
+								return
+							}
+						}
+						match st.CloseWrite() {
+							.Ok(_) => {}
+							.Err(e) => {
+								_ = serverErrors.TrySend("server closeWrite failed: " + e.ToString())
+							}
+						}
+						st.Close()
+					}
+				}
+				.Err(e) => {
+					_ = serverErrors.TrySend("accept failed: " + e.ToString())
+					break
+				}
+			}
+		}
+		_ = acceptDone.TrySend(.())
+	}
+
+	// Client opens 32 streams concurrently.
+	let clientWg = sync.WaitGroup.New()
+	clientWg.Add(numStreams)
+	let clientErrors = Channel[String].New(numStreams * 2)
+	let successCount = box atomic.I64.New(0)
+
+	var idx: I64 = 0
+	for idx < numStreams {
+		let streamIdx = idx
+		_ = spawn {
+			defer clientWg.Done()
+			var st = match client.OpenStream() {
+				.Ok(s) => s
+				.Err(e) => {
+					_ = clientErrors.TrySend("open failed: " + e.ToString())
+					return
+				}
+			}
+			defer st.Close()
+			// Client stream IDs must be odd and non-zero.
+			if (st.Id() & 1u32) == 0u32 {
+				_ = clientErrors.TrySend("expected odd client stream id, got " + st.Id().ToString())
+				return
+			}
+			let payload = MakePattern(3500 + streamIdx * 64, (streamIdx + 1) as U8)
+			match io.WriteAll[SmuxStream](var st, payload.AsSlice()) {
+				.Ok(_) => {}
+				.Err(e) => {
+					_ = clientErrors.TrySend("client write failed: " + e.ToString())
+					return
+				}
+			}
+			// Half-close client write direction so server finishes ReadAll and sends ACK+payload.
+			match st.CloseWrite() {
+				.Ok(_) => {}
+				.Err(e) => {
+					_ = clientErrors.TrySend("client closeWrite failed: " + e.ToString())
+					return
+				}
+			}
+			// Subsequent write after CloseWrite must fail.
+			match st.Write(b"after-fin") {
+				.Ok(_) => {
+					_ = clientErrors.TrySend("write succeeded after CloseWrite")
+					return
+				}
+				.Err(_) => {}
+			}
+			let reply = match io.ReadAll[SmuxStream](var st) {
+				.Ok(b) => b
+				.Err(e) => {
+					_ = clientErrors.TrySend("client read failed: " + e.ToString())
+					return
+				}
+			}
+			if reply.Len() != payload.Len() + 4 {
+				_ = clientErrors.TrySend("reply len mismatch: got " + reply.Len().ToString())
+				return
+			}
+			if reply[0] != b'A' || reply[1] != b'C' || reply[2] != b'K' || reply[3] != b':' {
+				_ = clientErrors.TrySend("reply missing ACK: prefix")
+				return
+			}
+			var j: I64 = 0
+			for j < payload.Len() {
+				if reply[j + 4] != payload[j] {
+					_ = clientErrors.TrySend("reply payload mismatch at " + j.ToString())
+					return
+				}
+				j += 1
+			}
+			_ = (*successCount).FetchAdd(1)
+		}
+		idx += 1
+	}
+
+	clientWg.Wait()
+	_ = <-acceptDone
+	serverWg.Wait()
+
+	match clientErrors.TryRecv() {
+		.Ok(msg) => t.Fail(msg)
+		_ => {}
+	}
+	match serverErrors.TryRecv() {
+		.Ok(msg) => t.Fail(msg)
+		_ => {}
+	}
+	t.Equal((*successCount).Load(), numStreams)
+}
+
+@Test
+fun TestV1AndServerInitiatedStreams(t: ^testing.Test) {
+	let pipes = MakeCustomPipePair()
+	let cfg = SmuxConfig{
+		version: VERSION_V1
+		keepAliveDisabled: true
+		maxFrameSize: 512
+		maxReceiveBuffer: 65536
+		maxStreamBuffer: 16384
+	}
+	var client = t.AssertOk(Client(pipes.0, cfg))
+	var server = t.AssertOk(Server(pipes.1, cfg))
+	defer client.Close()
+	defer server.Close()
+
+	// Server opens stream (must get even sid = 2)
+	var sStream = t.AssertOk(server.OpenStream())
+	t.Equal(sStream.Id(), 2u32)
+	var cStream = t.AssertOk(client.AcceptStream())
+	t.Equal(cStream.Id(), 2u32)
+	defer sStream.Close()
+	defer cStream.Close()
+
+	let msg = MakePattern(2048, 9u8)
+	_ = t.AssertOk(io.WriteAll[SmuxStream](var sStream, msg.AsSlice()))
+	_ = t.AssertOk(sStream.CloseWrite())
+
+	let got = t.AssertOk(io.ReadAll[SmuxStream](var cStream))
+	AssertBytesEqual(t, got.AsSlice(), msg.AsSlice(), "v1 server-initiated payload")
+	t.Equal(client.UpdSentCount(), 0)
+	t.Equal(server.UpdRecvCount(), 0)
+}
+
+@Test
+fun TestV2UpdWindowBackpressureBlockAndResume(t: ^testing.Test) {
+	let pair = t.AssertOk(MakeTcpPair())
+	let streamWin: I64 = 4096
+	let totalBytes: I64 = streamWin * 4
+	let cfg = SmuxConfig{
+		version: VERSION_V2
+		keepAliveDisabled: true
+		maxFrameSize: 1024
+		maxReceiveBuffer: 65536
+		maxStreamBuffer: streamWin
+	}
+	var client = t.AssertOk(Client(SmuxTransport.FromTcp(pair.0), cfg))
+	var server = t.AssertOk(Server(SmuxTransport.FromTcp(pair.1), cfg))
+	defer client.Close()
+	defer server.Close()
+
+	var cStream = t.AssertOk(client.OpenStream())
+	var sStream = t.AssertOk(server.AcceptStream())
+	defer cStream.Close()
+	defer sStream.Close()
+
+	let payload = MakePattern(totalBytes, 42u8)
+	let writerFinished = box atomic.Bool.New(false)
+	let writerResult = Channel[I64 ! io.IoError].New(1)
+
+	// Spawn writer sending 4x the receive window while server has NOT read yet.
+	_ = spawn {
+		var ws = cStream
+		let res = ws.Write(payload.AsSlice())
+		(*writerFinished).Store(true)
+		_ = writerResult.TrySend(res)
+	}
+
+	// Wait briefly: writer must block once the 4096-byte window is full!
+	time.SleepMillis(80)
+	t.Assert(!(*writerFinished).Load(), "writer should be blocked by v2 UPD receive window backpressure")
+	t.Equal(cStream.WriteWindowAvailable(), 0)
+
+	// Now server drains the stream in 1024-byte reads, emitting CMD_UPD frames so writer resumes.
+	let received = List[U8].WithCapacity(totalBytes)
+	for received.Len() < totalBytes {
+		let chunkBuf: List[U8] = []
+		let n = t.AssertOk(sStream.Read(chunkBuf, 1024))
+		t.Assert(n > 0, "unexpected EOF before receiving full payload")
+		received.AppendSlice(chunkBuf.AsSlice())
+	}
+
+	let wrote = t.AssertOk(t.AssertSome(<-writerResult))
+	t.Equal(wrote, totalBytes)
+	t.Assert((*writerFinished).Load())
+	AssertBytesEqual(t, received.AsSlice(), payload.AsSlice(), "v2 backpressure payload")
+	t.Assert(server.UpdSentCount() >= 2, "server should have sent CMD_UPD frames")
+	t.Assert(client.UpdRecvCount() >= 2, "client should have received CMD_UPD frames")
+}
+
+@Test
+fun TestKeepAliveActiveAndTimeout(t: ^testing.Test) {
+	// 1) Active peers exchanging CMD_NOP stay alive past keepAliveTimeoutMs.
+	t.Run("active-nop-keeps-session-alive", (st) => {
+		let pair = st.AssertOk(MakeTcpPair())
+		let cfg = SmuxConfig{
+			version: VERSION_V2
+			keepAliveDisabled: false
+			keepAliveIntervalMs: 25
+			keepAliveTimeoutMs: 140
+		}
+		var client = st.AssertOk(Client(SmuxTransport.FromTcp(pair.0), cfg))
+		var server = st.AssertOk(Server(SmuxTransport.FromTcp(pair.1), cfg))
+		defer client.Close()
+		defer server.Close()
+		time.SleepMillis(190)
+		st.Assert(!client.IsClosed(), "client session should stay alive via NOP keepalive")
+		st.Assert(!server.IsClosed(), "server session should stay alive via NOP keepalive")
+		st.Assert(client.NopSentCount() > 0, "client should have sent NOP")
+		st.Assert(client.NopRecvCount() > 0, "client should have received NOP")
+		st.Assert(server.NopSentCount() > 0, "server should have sent NOP")
+		st.Assert(server.NopRecvCount() > 0, "server should have received NOP")
+	})
+
+	// 2) Silent peer causes keepalive timeout and closes session with Timeout error.
+	t.Run("silent-peer-triggers-keepalive-timeout", (st) => {
+		let pair = st.AssertOk(MakeTcpPair())
+		var silentPeer = pair.1
+		defer silentPeer.Close()
+		let cfg = SmuxConfig{
+			version: VERSION_V2
+			keepAliveDisabled: false
+			keepAliveIntervalMs: 25
+			keepAliveTimeoutMs: 90
+		}
+		var client = st.AssertOk(Client(SmuxTransport.FromTcp(pair.0), cfg))
+		defer client.Close()
+		let err = st.AssertErr(client.AcceptStream())
+		st.Assert(err.kind == .Timeout, "expected Timeout error, got: " + err.ToString())
+		st.Assert(client.IsClosed(), "client session must be closed after keepalive timeout")
+		st.Assert(client.NopSentCount() > 0, "client should have sent at least one NOP before timeout")
+		let lastErr = st.AssertSome(client.LastError())
+		st.Assert(lastErr.kind == .Timeout)
+	})
+
+	// AcceptStream must unblock with Timeout once keepalive expires.
+}

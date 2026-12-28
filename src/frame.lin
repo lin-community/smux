@@ -1,0 +1,295 @@
+//! Wire-format encoder and decoder strictly compatible with `xtaci/smux` v1 and v2.
+//!
+//! Frame layout (8-byte header followed by `length` payload bytes):
+//! ```text
+//! | 0      | 1      | 2..3 (LE)  | 4..7 (LE)  | 8..8+length  |
+//! | ver U8 | cmd U8 | length U16 | sid U32    | data [U8]    |
+//! ```
+//!
+//! For v2 `CMD_UPD` (`cmd = 4`), `length` MUST be `8` and the payload layout is:
+//! ```text
+//! | 0..3 (LE)    | 4..7 (LE)  |
+//! | consumed U32 | window U32 |
+//! ```
+
+/// Protocol version 1 (`xtaci/smux` v1).
+pub const VERSION_V1: U8 = 1u8
+
+/// Protocol version 2 (`xtaci/smux` v2, adds per-stream `CMD_UPD` receive window flow control).
+pub const VERSION_V2: U8 = 2u8
+
+/// Fixed wire size of a `smux` frame header in bytes.
+pub const HEADER_SIZE: I64 = 8
+
+/// Fixed wire size of a v2 `CMD_UPD` frame payload in bytes.
+pub const UPD_PAYLOAD_SIZE: I64 = 8
+
+/// Maximum payload size representable by the 16-bit frame length field.
+pub const MAX_FRAME_PAYLOAD: I64 = 65535
+
+/// Command: open a new multiplexed stream.
+pub const CMD_SYN: U8 = 0u8
+
+/// Command: half-close the sender's write side of a stream (EOF).
+pub const CMD_FIN: U8 = 1u8
+
+/// Command: push application data bytes onto a stream.
+pub const CMD_PSH: U8 = 2u8
+
+/// Command: keepalive / no-operation probe (`sid = 0`, `length = 0`).
+pub const CMD_NOP: U8 = 3u8
+
+/// Command (v2 only): update peer with total consumed bytes and receive window size.
+pub const CMD_UPD: U8 = 4u8
+
+/// Decoded 8-byte `smux` frame header.
+pub struct FrameHeader {
+	pub ver: U8
+	pub cmd: U8
+	pub length: U16
+	pub sid: U32
+}
+
+def FrameHeader: Eq {
+	@NoGC
+	pub fun Eq(self, other: FrameHeader) -> Bool {
+		self.ver == other.ver && self.cmd == other.cmd && self.length == other.length && self.sid == other.sid
+	}
+}
+
+/// Decoded 8-byte payload of a v2 `CMD_UPD` frame.
+pub struct UpdPayload {
+	pub consumed: U32
+	pub window: U32
+}
+
+def UpdPayload: Eq {
+	@NoGC
+	pub fun Eq(self, other: UpdPayload) -> Bool {
+		self.consumed == other.consumed && self.window == other.window
+	}
+}
+
+/// Complete `smux` protocol frame (header metadata + payload bytes).
+pub struct Frame {
+	pub ver: U8
+	pub cmd: U8
+	pub sid: U32
+	pub data: List[U8]
+}
+
+@NoGC
+fun ReadU16LE(raw: Slice[U8], off: I64) -> U16 {
+	(raw[off] as U16) | ((raw[off + 1] as U16) << 8u16)
+}
+
+@NoGC
+fun ReadU32LE(raw: Slice[U8], off: I64) -> U32 {
+	(raw[off] as U32) | ((raw[off + 1] as U32) << 8u32) | ((raw[off + 2] as U32) << 16u32) |
+		((raw[off + 3] as U32) << 24u32)
+}
+
+/// Encodes a `FrameHeader` into its exact 8-byte little-endian wire representation.
+@NoGC
+pub fun EncodeHeader(hdr: FrameHeader) -> Array[U8, 8] {
+	let len = hdr.length
+	let sid = hdr.sid
+	[
+		hdr.ver, hdr.cmd, (len & 0xffu16) as U8, ((len >> 8u16) & 0xffu16) as U8,
+		(sid & 0xffu32) as U8, ((sid >> 8u32) & 0xffu32) as U8, ((sid >> 16u32) & 0xffu32) as U8,
+		((sid >> 24u32) & 0xffu32) as U8
+	]
+}
+
+/// Appends the 8-byte wire representation of `hdr` onto `dst`.
+pub fun EncodeHeaderInto(hdr: FrameHeader, dst: List[U8]) {
+	let raw = EncodeHeader(hdr)
+	dst.AppendSlice(raw.AsSlice())
+}
+
+/// Validates and decodes an 8-byte `smux` frame header from the start of `raw`.
+pub fun DecodeHeader(raw: Slice[U8]) -> FrameHeader ! SmuxError {
+	if raw.Len() < HEADER_SIZE {
+		return .Err(SmuxError.New(.InvalidFrame, "smux: truncated frame header"))
+	}
+	let ver = raw[0]
+	if ver != VERSION_V1 && ver != VERSION_V2 {
+		return .Err(SmuxError.New(.InvalidVersion, "smux: unsupported protocol version " + ver.ToString()))
+	}
+	let cmd = raw[1]
+	if cmd > CMD_UPD {
+		return .Err(SmuxError.New(.InvalidCommand, "smux: unknown command " + cmd.ToString()))
+	}
+	if cmd == CMD_UPD && ver == VERSION_V1 {
+		return .Err(SmuxError.New(.InvalidCommand, "smux: CMD_UPD is not allowed in v1"))
+	}
+	let length = ReadU16LE(raw, 2)
+	if cmd == CMD_UPD && length as I64 != UPD_PAYLOAD_SIZE {
+		return .Err(SmuxError.New(.InvalidFrame, "smux: CMD_UPD payload length must be 8"))
+	}
+	let sid = ReadU32LE(raw, 4)
+	.Ok(FrameHeader{
+		ver: ver
+		cmd: cmd
+		length: length
+		sid: sid
+	})
+}
+
+/// Encodes a v2 `CMD_UPD` payload (`consumed: U32 LE`, `window: U32 LE`) into 8 bytes.
+@NoGC
+pub fun EncodeUpdPayload(upd: UpdPayload) -> Array[U8, 8] {
+	let c = upd.consumed
+	let w = upd.window
+	[
+		(c & 0xffu32) as U8, ((c >> 8u32) & 0xffu32) as U8, ((c >> 16u32) & 0xffu32) as U8,
+		((c >> 24u32) & 0xffu32) as U8, (w & 0xffu32) as U8, ((w >> 8u32) & 0xffu32) as U8,
+		((w >> 16u32) & 0xffu32) as U8, ((w >> 24u32) & 0xffu32) as U8
+	]
+}
+
+/// Appends the 8-byte wire representation of `upd` onto `dst`.
+pub fun EncodeUpdPayloadInto(upd: UpdPayload, dst: List[U8]) {
+	let raw = EncodeUpdPayload(upd)
+	dst.AppendSlice(raw.AsSlice())
+}
+
+/// Decodes an 8-byte v2 `CMD_UPD` payload from `raw`.
+pub fun DecodeUpdPayload(raw: Slice[U8]) -> UpdPayload ! SmuxError {
+	if raw.Len() != UPD_PAYLOAD_SIZE {
+		return .Err(SmuxError.New(.InvalidFrame, "smux: CMD_UPD payload must be exactly 8 bytes"))
+	}
+	let consumed = ReadU32LE(raw, 0)
+	let window = ReadU32LE(raw, 4)
+	.Ok(UpdPayload{ consumed: consumed; window: window })
+}
+
+def Frame {
+	/// Creates a control frame with an empty payload (`CMD_SYN`, `CMD_FIN`, or `CMD_NOP`).
+	pub fun New(ver: U8, cmd: U8, sid: U32) -> Frame {
+		Frame{
+			ver: ver
+			cmd: cmd
+			sid: sid
+			data: []
+		}
+	}
+
+	/// Creates a `CMD_PSH` data frame copying bytes from `data`.
+	pub fun NewData(ver: U8, sid: U32, data: Slice[U8]) -> Frame {
+		let buf = List[U8].WithCapacity(data.Len())
+		if data.Len() > 0 {
+			buf.AppendSlice(data)
+		}
+		Frame{
+			ver: ver
+			cmd: CMD_PSH
+			sid: sid
+			data: buf
+		}
+	}
+
+	/// Creates a v2 `CMD_UPD` flow-control frame.
+	pub fun NewUpd(sid: U32, consumed: U32, window: U32) -> Frame {
+		let buf = List[U8].WithCapacity(UPD_PAYLOAD_SIZE)
+		EncodeUpdPayloadInto(UpdPayload{ consumed: consumed; window: window }, buf)
+		Frame{
+			ver: VERSION_V2
+			cmd: CMD_UPD
+			sid: sid
+			data: buf
+		}
+	}
+
+	/// Returns the `FrameHeader` corresponding to this frame.
+	pub fun Header(self) -> FrameHeader {
+		FrameHeader{
+			ver: self.ver
+			cmd: self.cmd
+			length: self.data.Len() as U16
+			sid: self.sid
+		}
+	}
+
+	/// Appends this frame's complete wire encoding (8-byte header + payload) onto `dst`.
+	pub fun EncodeInto(self, dst: List[U8]) -> Unit ! SmuxError {
+		if self.ver != VERSION_V1 && self.ver != VERSION_V2 {
+			return .Err(SmuxError.New(.InvalidVersion, "smux: unsupported protocol version"))
+		}
+		if self.cmd > CMD_UPD {
+			return .Err(SmuxError.New(.InvalidCommand, "smux: unknown command"))
+		}
+		if self.cmd == CMD_UPD && self.ver == VERSION_V1 {
+			return .Err(SmuxError.New(.InvalidCommand, "smux: CMD_UPD is not allowed in v1"))
+		}
+		let n = self.data.Len()
+		if n > MAX_FRAME_PAYLOAD {
+			return .Err(SmuxError.New(.InvalidFrame, "smux: frame payload exceeds 65535 bytes"))
+		}
+		if self.cmd == CMD_UPD && n != UPD_PAYLOAD_SIZE {
+			return .Err(SmuxError.New(.InvalidFrame, "smux: CMD_UPD payload length must be 8"))
+		}
+		EncodeHeaderInto(
+			FrameHeader{
+				ver: self.ver
+				cmd: self.cmd
+				length: n as U16
+				sid: self.sid
+			},
+			dst
+		)
+		if n > 0 {
+			dst.AppendSlice(self.data.AsSlice())
+		}
+		.Ok(.())
+	}
+
+	/// Encodes this frame into a newly allocated wire byte buffer.
+	pub fun Encode(self) -> List[U8] ! SmuxError {
+		let out = List[U8].WithCapacity(HEADER_SIZE + self.data.Len())
+		try self.EncodeInto(out)
+		.Ok(out)
+	}
+}
+
+/// Decodes a single complete `smux` frame from `raw`.
+pub fun DecodeFrame(raw: Slice[U8]) -> Frame ! SmuxError {
+	let hdr = try DecodeHeader(raw)
+	let payloadLen = hdr.length as I64
+	let totalLen = HEADER_SIZE + payloadLen
+	if raw.Len() < totalLen {
+		return .Err(SmuxError.New(.InvalidFrame, "smux: truncated frame payload"))
+	}
+	let data = List[U8].WithCapacity(payloadLen)
+	if payloadLen > 0 {
+		data.AppendSlice(raw[HEADER_SIZE..totalLen])
+	}
+	.Ok(Frame{
+		ver: hdr.ver
+		cmd: hdr.cmd
+		sid: hdr.sid
+		data: data
+	})
+}
+
+/// Encodes a header + payload slice directly into a fresh wire byte buffer without double copying.
+pub fun EncodeWireFrame(ver: U8, cmd: U8, sid: U32, payload: Slice[U8]) -> List[U8] ! SmuxError {
+	let n = payload.Len()
+	if n > MAX_FRAME_PAYLOAD {
+		return .Err(SmuxError.New(.InvalidFrame, "smux: frame payload exceeds 65535 bytes"))
+	}
+	let out = List[U8].WithCapacity(HEADER_SIZE + n)
+	EncodeHeaderInto(
+		FrameHeader{
+			ver: ver
+			cmd: cmd
+			length: n as U16
+			sid: sid
+		},
+		out
+	)
+	if n > 0 {
+		out.AppendSlice(payload)
+	}
+	.Ok(out)
+}

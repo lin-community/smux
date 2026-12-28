@@ -19,7 +19,7 @@ pub struct SmuxCustomTransport {
 /// Underlying bidirectional byte transport for a `SmuxSession`.
 pub enum SmuxTransport {
 	Plain(net.TcpStream)
-	Tls(tls.TlsStream)
+	Tls(tls.Stream)
 	Custom(SmuxCustomTransport)
 }
 
@@ -29,8 +29,8 @@ def SmuxTransport {
 		SmuxTransport.Plain(stream)
 	}
 
-	/// Wraps a `std.tls.TlsStream` as a `SmuxTransport.Tls`.
-	pub fun FromTls(stream: tls.TlsStream) -> SmuxTransport {
+	/// Wraps a `std.tls.Stream` as a `SmuxTransport.Tls`.
+	pub fun FromTls(stream: tls.Stream) -> SmuxTransport {
 		SmuxTransport.Tls(stream)
 	}
 
@@ -47,7 +47,7 @@ def SmuxTransport {
 		}
 	}
 
-	/// Returns `true` when backed by `std.tls.TlsStream`.
+	/// Returns `true` when backed by `std.tls.Stream`.
 	pub fun IsTls(self) -> Bool {
 		match self {
 			.Tls(_) => true

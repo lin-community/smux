@@ -102,13 +102,13 @@ fun StreamPushData(inner: ^StreamInner, payload: Slice[U8]) {
 	}
 	let chunk = List[U8].WithCapacity(n)
 	chunk.AppendSlice(payload)
-	let accepted: Bool = (*inner).mu.With((st) => {
+	let accepted: Bool = (*inner).mu.With { st =>
 		if (*st).localReadClosed || (*st).remoteFin || (*st).sessionClosed {
 			return false
 		}
 		(*st).recvBuf.AppendSlice(chunk.AsSlice())
 		true
-	})
+	}
 	if accepted {
 		_ = (*(*inner).sess).bucket.FetchSub(n)
 		_ = (*inner).readNotify.TrySend(.())
@@ -116,30 +116,30 @@ fun StreamPushData(inner: ^StreamInner, payload: Slice[U8]) {
 }
 
 fun StreamMarkRemoteFin(inner: ^StreamInner) -> Bool {
-	let shouldRemove: Bool = (*inner).mu.With((st) => {
+	let shouldRemove: Bool = (*inner).mu.With { st =>
 		(*st).remoteFin = true
 		CloseReadNotifyLocked(inner, st)
 		(*st).localWriteClosed || (*st).localReadClosed
-	})
+	}
 	shouldRemove
 }
 
 fun StreamApplyUpd(inner: ^StreamInner, consumed: U32, window: U32) {
-	let shouldWake: Bool = (*inner).mu.With((st) => {
+	let shouldWake: Bool = (*inner).mu.With { st =>
 		if (*st).localWriteClosed || (*st).sessionClosed {
 			return false
 		}
 		(*st).peerConsumed = consumed
 		(*st).peerWindow = window
 		true
-	})
+	}
 	if shouldWake {
 		_ = (*inner).writeWinNotify.TrySend(.())
 	}
 }
 
 fun StreamMarkSessionClosed(inner: ^StreamInner, err: SmuxError) {
-	let discarded: I64 = (*inner).mu.With((st) => {
+	let discarded: I64 = (*inner).mu.With { st =>
 		(*st).sessionClosed = true
 		if (*st).sessionErr == .None {
 			(*st).sessionErr = .Some(err)
@@ -147,7 +147,7 @@ fun StreamMarkSessionClosed(inner: ^StreamInner, err: SmuxError) {
 		CloseReadNotifyLocked(inner, st)
 		CloseWriteWinNotifyLocked(inner, st)
 		0
-	})
+	}
 	_ = discarded
 }
 
@@ -189,42 +189,42 @@ def SmuxStream {
 
 	/// Returns the number of unread bytes currently buffered locally for this stream.
 	pub fun BufferedReadBytes(self) -> I64 {
-		(*self.inner).mu.With((st) => (*st).recvBuf.Len() - (*st).recvHead)
+		(*self.inner).mu.With(st => (*st).recvBuf.Len() - (*st).recvHead)
 	}
 
 	/// Returns `true` if both read and write sides are closed or the parent session is closed.
 	pub fun IsClosed(self) -> Bool {
-		(*self.inner).mu.With((st) => ((*st).localReadClosed && (*st).localWriteClosed) || (*st).sessionClosed)
+		(*self.inner).mu.With(st => ((*st).localReadClosed && (*st).localWriteClosed) || (*st).sessionClosed)
 	}
 
 	/// Returns `true` if `CloseWrite` or `Close` has been called locally.
 	pub fun IsWriteClosed(self) -> Bool {
-		(*self.inner).mu.With((st) => (*st).localWriteClosed || (*st).sessionClosed)
+		(*self.inner).mu.With(st => (*st).localWriteClosed || (*st).sessionClosed)
 	}
 
 	/// Returns `true` if the remote peer has sent `CMD_FIN` on this stream.
 	pub fun IsRemoteClosed(self) -> Bool {
-		(*self.inner).mu.With((st) => (*st).remoteFin)
+		(*self.inner).mu.With(st => (*st).remoteFin)
 	}
 
 	/// Returns the remote peer's currently advertised v2 receive window in bytes.
 	pub fun PeerWindow(self) -> U32 {
-		(*self.inner).mu.With((st) => (*st).peerWindow)
+		(*self.inner).mu.With(st => (*st).peerWindow)
 	}
 
 	/// Returns the remote peer's last reported v2 consumed byte counter.
 	pub fun PeerConsumed(self) -> U32 {
-		(*self.inner).mu.With((st) => (*st).peerConsumed)
+		(*self.inner).mu.With(st => (*st).peerConsumed)
 	}
 
 	/// Returns the remaining v2 send window in bytes before writes block on backpressure.
 	pub fun WriteWindowAvailable(self) -> I64 {
-		(*self.inner).mu.With((st) => {
+		(*self.inner).mu.With { st =>
 			let d = SignedDiffU32((*st).numWritten, (*st).peerConsumed)
 			let inFlight = if d < 0 { 0 } else { d }
 			let avail = (*st).peerWindow as I64 - inFlight
 			if avail < 0 { 0 } else { avail }
-		})
+		}
 	}
 
 	/// Writes all bytes of `data` to the stream.
@@ -246,7 +246,7 @@ def SmuxStream {
 		let inner = self.inner
 		let sess = (*inner).sess
 		let sid = (*inner).id
-		let action: struct(Bool, Bool, ?SmuxError) = (*inner).mu.With((st) => {
+		let action: struct(Bool, Bool, ?SmuxError) = (*inner).mu.With { st =>
 			if (*st).localWriteClosed {
 				return .(false, false, .None)
 			}
@@ -257,7 +257,7 @@ def SmuxStream {
 				return .(false, shouldRemove, (*st).sessionErr)
 			}
 			.(true, shouldRemove, .None)
-		})
+		}
 		if action.1 {
 			SessionRemoveStream(sess, sid)
 		}
@@ -297,7 +297,7 @@ def SmuxStream: io.Reader {
 		}
 
 		for true {
-			let step: ReadStep = (*inner).mu.With((st) => {
+			let step: ReadStep = (*inner).mu.With { st =>
 				let avail = (*st).recvBuf.Len() - (*st).recvHead
 				if avail > 0 {
 					let take = if max < avail { max } else { avail }
@@ -342,7 +342,7 @@ def SmuxStream: io.Reader {
 					return ReadStep.Fail(err)
 				}
 				ReadStep.Wait
-			})
+			}
 
 			match step {
 				.GotBytes(take, sendUpd, updConsumed, updWindow) => {
@@ -414,7 +414,7 @@ def SmuxStream: io.Writer {
 		var written: I64 = 0
 		for written < total {
 			let remaining = total - written
-			let step: WriteStep = (*inner).mu.With((st) => {
+			let step: WriteStep = (*inner).mu.With { st =>
 				if (*st).localWriteClosed {
 					return WriteStep.Fail(io.IoError.New(.BrokenPipe, "smux: stream write closed"))
 				}
@@ -449,7 +449,7 @@ def SmuxStream: io.Writer {
 				}
 				(*st).numWritten = WrappingAddU32((*st).numWritten, chunk)
 				WriteStep.Allowed(chunk)
-			})
+			}
 
 			match step {
 				.Allowed(chunk) => {
@@ -518,7 +518,7 @@ def SmuxStream: Close {
 		let inner = self.inner
 		let sess = (*inner).sess
 		let sid = (*inner).id
-		let res: struct(Bool, I64) = (*inner).mu.With((st) => {
+		let res: struct(Bool, I64) = (*inner).mu.With { st =>
 			let needFin = !(*st).localWriteClosed && !(*st).sessionClosed
 			(*st).localWriteClosed = true
 			(*st).localReadClosed = true
@@ -528,7 +528,7 @@ def SmuxStream: Close {
 			CloseReadNotifyLocked(inner, st)
 			CloseWriteWinNotifyLocked(inner, st)
 			.(needFin, unread)
-		})
+		}
 		if res.1 > 0 {
 			_ = (*sess).bucket.FetchAdd(res.1)
 			SessionNotifyBucket(sess)

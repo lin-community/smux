@@ -67,13 +67,13 @@ fun HalfPipeWrite(p: ^HalfPipe, src: Slice[U8]) -> Unit ! io.IoError {
 	if src.Len() > 0 {
 		copyBuf.AppendSlice(src)
 	}
-	let ok: Bool = (*p).mu.With((st) => {
+	let ok: Bool = (*p).mu.With { st =>
 		if (*st).closed {
 			return false
 		}
 		(*st).data.AppendSlice(copyBuf.AsSlice())
 		true
-	})
+	}
 	if !ok {
 		return .Err(io.IoError.New(.BrokenPipe, "pipe closed"))
 	}
@@ -89,7 +89,7 @@ fun HalfPipeRead(p: ^HalfPipe, dst: List[U8], max: I64) -> I64 ! io.IoError {
 		return .Ok(0)
 	}
 	for true {
-		let got: I64 = (*p).mu.With((st) => {
+		let got: I64 = (*p).mu.With { st =>
 			let avail = (*st).data.Len() - (*st).head
 			if avail > 0 {
 				let take = if max < avail { max } else { avail }
@@ -105,7 +105,7 @@ fun HalfPipeRead(p: ^HalfPipe, dst: List[U8], max: I64) -> I64 ! io.IoError {
 				return 0
 			}
 			-1
-		})
+		}
 		if got >= 0 {
 			return .Ok(got)
 		}
@@ -115,14 +115,14 @@ fun HalfPipeRead(p: ^HalfPipe, dst: List[U8], max: I64) -> I64 ! io.IoError {
 }
 
 fun HalfPipeClose(p: ^HalfPipe) {
-	(*p).mu.With((st) => {
+	(*p).mu.With { st =>
 		(*st).closed = true
 		if !(*st).notifyClosed {
 			(*st).notifyClosed = true
 			var ch = (*p).notify
 			ch.Close()
 		}
-	})
+	}
 }
 
 fun MakeCustomPipePair() -> struct(SmuxTransport, SmuxTransport) {
@@ -233,7 +233,7 @@ fun TestWireHeaderAlignmentV1AndV2(t: ^testing.Test) {
 	let updWire = t.AssertOk(updFrame.Encode())
 	let wantUpd: Array[U8, 16] = [
 		2u8, 4u8, 8u8, 0u8, 7u8, 0u8, 0u8, 0u8, 0x03u8, 0x02u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
-		0x04u8, 0x00u8
+		0x04u8, 0x00u8,
 	]
 	AssertBytesEqual(t, updWire.AsSlice(), wantUpd.AsSlice(), "v2 UPD full wire frame")
 	let decodedUpdFrame = t.AssertOk(DecodeFrame(updWire.AsSlice()))
@@ -580,7 +580,7 @@ fun TestV2UpdWindowBackpressureBlockAndResume(t: ^testing.Test) {
 @Test
 fun TestKeepAliveActiveAndTimeout(t: ^testing.Test) {
 	// 1) Active peers exchanging CMD_NOP stay alive past keepAliveTimeoutMs.
-	t.Run("active-nop-keeps-session-alive", (st) => {
+	t.Run("active-nop-keeps-session-alive") { st =>
 		let pair = st.AssertOk(MakeTcpPair())
 		let cfg = SmuxConfig{
 			version: VERSION_V2
@@ -599,10 +599,10 @@ fun TestKeepAliveActiveAndTimeout(t: ^testing.Test) {
 		st.Assert(client.NopRecvCount() > 0, "client should have received NOP")
 		st.Assert(server.NopSentCount() > 0, "server should have sent NOP")
 		st.Assert(server.NopRecvCount() > 0, "server should have received NOP")
-	})
+	}
 
 	// 2) Silent peer causes keepalive timeout and closes session with Timeout error.
-	t.Run("silent-peer-triggers-keepalive-timeout", (st) => {
+	t.Run("silent-peer-triggers-keepalive-timeout") { st =>
 		let pair = st.AssertOk(MakeTcpPair())
 		var silentPeer = pair.1
 		defer silentPeer.Close()
@@ -620,7 +620,7 @@ fun TestKeepAliveActiveAndTimeout(t: ^testing.Test) {
 		st.Assert(client.NopSentCount() > 0, "client should have sent at least one NOP before timeout")
 		let lastErr = st.AssertSome(client.LastError())
 		st.Assert(lastErr.kind == .Timeout)
-	})
+	}
 
 	// AcceptStream must unblock with Timeout once keepalive expires.
 }

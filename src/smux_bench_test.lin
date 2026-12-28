@@ -12,22 +12,22 @@ fun BenchHeaderEncodeDecode(b: ^testing.Bench) {
 		sid: 42u32
 	}
 	b.SetBytes(HEADER_SIZE)
-	b.Iter(() => {
+	b.Iter { =>
 		let raw = EncodeHeader(hdr)
 		let dec = DecodeHeader(raw.AsSlice())
 		b.Keep(dec)
-	})
+	}
 }
 
 @Bench
 fun BenchUpdPayloadEncodeDecode(b: ^testing.Bench) {
 	let upd = UpdPayload{ consumed: 131072u32; window: 65536u32 }
 	b.SetBytes(UPD_PAYLOAD_SIZE)
-	b.Iter(() => {
+	b.Iter { =>
 		let raw = EncodeUpdPayload(upd)
 		let dec = DecodeUpdPayload(raw.AsSlice())
 		b.Keep(dec)
-	})
+	}
 }
 
 @Bench
@@ -41,12 +41,12 @@ fun BenchFrameEncodeDecode1KiB(b: ^testing.Bench) {
 	let frame = Frame.NewData(VERSION_V2, 1u32, payload.AsSlice())
 	let scratch = List[U8].WithCapacity(HEADER_SIZE + 1024)
 	b.SetBytes(HEADER_SIZE + 1024)
-	b.Iter(() => {
+	b.Iter { =>
 		scratch.Clear()
 		_ = frame.EncodeInto(scratch)
 		let dec = DecodeFrame(scratch.AsSlice())
 		b.Keep(dec)
-	})
+	}
 }
 
 @Bench
@@ -119,11 +119,11 @@ fun BenchStreamEcho4KiBCustom(b: ^testing.Bench) {
 	}
 	let reply = List[U8].WithCapacity(4096)
 	b.SetBytes(4096)
-	b.Iter(() => {
+	b.Iter { =>
 		var cs = cStream
 		reply.Clear()
 		_ = io.WriteAll[SmuxStream](var cs, payload.AsSlice())
 		_ = io.ReadExact[SmuxStream](var cs, reply, 4096)
 		b.Keep(reply.Len())
-	})
+	}
 }

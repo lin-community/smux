@@ -53,7 +53,7 @@ enum PushStep {
 
 fun WriteQueuePush(q: ^WriteQueue, raw: List[U8], blockIfFull: Bool) -> Unit ! SmuxError {
 	for true {
-		let step: PushStep = (*q).mu.With((st) => {
+		let step: PushStep = (*q).mu.With { st =>
 			if (*st).closed {
 				let err = (*st).closeErr ?? SmuxError.New(.SessionClosed, "smux: session closed")
 				return PushStep.Closed(err)
@@ -67,7 +67,7 @@ fun WriteQueuePush(q: ^WriteQueue, raw: List[U8], blockIfFull: Bool) -> Unit ! S
 			}
 			(*st).items.Push(raw)
 			PushStep.Pushed
-		})
+		}
 		match step {
 			.Pushed => {
 				_ = (*q).notEmpty.TrySend(.())
@@ -90,7 +90,7 @@ enum PopStep {
 }
 
 fun WriteQueueTryPop(q: ^WriteQueue) -> PopStep {
-	let res: PopStep = (*q).mu.With((st) => {
+	let res: PopStep = (*q).mu.With { st =>
 		let avail = (*st).items.Len() - (*st).head
 		if avail > 0 {
 			let item = (*st).items[(*st).head]
@@ -115,7 +115,7 @@ fun WriteQueueTryPop(q: ^WriteQueue) -> PopStep {
 			return PopStep.Closed
 		}
 		PopStep.Empty
-	})
+	}
 	match res {
 		.Item(_) => {
 			_ = (*q).notFull.TrySend(.())
@@ -139,7 +139,7 @@ fun WriteQueuePop(q: ^WriteQueue) -> ?List[U8] {
 }
 
 fun WriteQueueClose(q: ^WriteQueue, err: SmuxError) {
-	(*q).mu.With((st) => {
+	(*q).mu.With { st =>
 		(*st).closed = true
 		if (*st).closeErr == .None {
 			(*st).closeErr = .Some(err)
@@ -154,7 +154,7 @@ fun WriteQueueClose(q: ^WriteQueue, err: SmuxError) {
 			var ch = (*q).notFull
 			ch.Close()
 		}
-	})
+	}
 }
 
 struct AcceptQueueState {
@@ -186,7 +186,7 @@ fun NewAcceptQueue(maxItems: I64) -> ^AcceptQueue {
 }
 
 fun AcceptQueuePush(q: ^AcceptQueue, s: SmuxStream) -> Bool {
-	let ok: Bool = (*q).mu.With((st) => {
+	let ok: Bool = (*q).mu.With { st =>
 		if (*st).closed {
 			return false
 		}
@@ -196,7 +196,7 @@ fun AcceptQueuePush(q: ^AcceptQueue, s: SmuxStream) -> Bool {
 		}
 		(*st).items.Push(s)
 		true
-	})
+	}
 	if ok {
 		_ = (*q).notEmpty.TrySend(.())
 	}
@@ -211,7 +211,7 @@ enum AcceptPopStep {
 
 fun AcceptQueuePop(q: ^AcceptQueue) -> SmuxStream ! SmuxError {
 	for true {
-		let step: AcceptPopStep = (*q).mu.With((st) => {
+		let step: AcceptPopStep = (*q).mu.With { st =>
 			if (*st).head < (*st).items.Len() {
 				let item = (*st).items[(*st).head]
 				(*st).head += 1
@@ -236,7 +236,7 @@ fun AcceptQueuePop(q: ^AcceptQueue) -> SmuxStream ! SmuxError {
 				return AcceptPopStep.Closed(err)
 			}
 			AcceptPopStep.Wait
-		})
+		}
 		match step {
 			.Item(s) => return .Ok(s)
 			.Closed(err) => return .Err(err)
@@ -249,7 +249,7 @@ fun AcceptQueuePop(q: ^AcceptQueue) -> SmuxStream ! SmuxError {
 }
 
 fun AcceptQueueClose(q: ^AcceptQueue, err: SmuxError) {
-	(*q).mu.With((st) => {
+	(*q).mu.With { st =>
 		(*st).closed = true
 		if (*st).closeErr == .None {
 			(*st).closeErr = .Some(err)
@@ -259,7 +259,7 @@ fun AcceptQueueClose(q: ^AcceptQueue, err: SmuxError) {
 			var ch = (*q).notEmpty
 			ch.Close()
 		}
-	})
+	}
 }
 
 struct SessionMapState {
@@ -295,9 +295,9 @@ fun SessionEnqueueWrite(sess: ^SessionInner, raw: List[U8], blockIfFull: Bool) -
 }
 
 fun SessionRemoveStream(sess: ^SessionInner, sid: U32) {
-	(*sess).mu.With((st) => {
+	(*sess).mu.With { st =>
 		_ = (*st).streams.Delete(sid)
-	})
+	}
 }
 
 fun SessionNotifyBucket(sess: ^SessionInner) {
@@ -306,7 +306,7 @@ fun SessionNotifyBucket(sess: ^SessionInner) {
 
 fun CloseSessionWithError(sess: ^SessionInner, err: SmuxError) {
 	let alreadyClosed = (*sess).closed.Swap(true)
-	let streamsToClose: List[^StreamInner] = (*sess).mu.With((st) => {
+	let streamsToClose: List[^StreamInner] = (*sess).mu.With { st =>
 		(*st).closed = true
 		if (*st).closeErr == .None {
 			(*st).closeErr = .Some(err)
@@ -324,7 +324,7 @@ fun CloseSessionWithError(sess: ^SessionInner, err: SmuxError) {
 		let vals = (*st).streams.Values()
 		(*st).streams.Clear()
 		vals
-	})
+	}
 	WriteQueueClose((*sess).writeQ, err)
 	AcceptQueueClose((*sess).acceptQ, err)
 	for s in streamsToClose {
@@ -350,7 +350,7 @@ fun HandleIncomingFrame(sess: ^SessionInner, hdr: FrameHeader, payload: Slice[U8
 	if hdr.cmd == CMD_SYN {
 		let sid = hdr.sid
 		let initialWin = (*sess).config.maxStreamBuffer as U32
-		let created: ?^StreamInner = (*sess).mu.With((st) => {
+		let created: ?^StreamInner = (*sess).mu.With { st =>
 			if (*st).closed {
 				return .None
 			}
@@ -360,7 +360,7 @@ fun HandleIncomingFrame(sess: ^SessionInner, hdr: FrameHeader, payload: Slice[U8
 			let s = NewStreamInner(sid, sess, initialWin)
 			(*st).streams.Set(sid, s)
 			.Some(s)
-		})
+		}
 		if let .Some(streamInner) = created {
 			if (*sess).config.version == VERSION_V2 {
 				let updBytes = EncodeUpdPayload(UpdPayload{ consumed: 0u32; window: initialWin })
@@ -392,7 +392,7 @@ fun HandleIncomingFrame(sess: ^SessionInner, hdr: FrameHeader, payload: Slice[U8
 	}
 
 	if hdr.cmd == CMD_FIN {
-		let streamOpt: ?^StreamInner = (*sess).mu.With((st) => (*st).streams.Get(hdr.sid))
+		let streamOpt: ?^StreamInner = (*sess).mu.With(st => (*st).streams.Get(hdr.sid))
 		if let .Some(s) = streamOpt {
 			if StreamMarkRemoteFin(s) {
 				SessionRemoveStream(sess, hdr.sid)
@@ -402,7 +402,7 @@ fun HandleIncomingFrame(sess: ^SessionInner, hdr: FrameHeader, payload: Slice[U8
 	}
 
 	if hdr.cmd == CMD_PSH {
-		let streamOpt: ?^StreamInner = (*sess).mu.With((st) => (*st).streams.Get(hdr.sid))
+		let streamOpt: ?^StreamInner = (*sess).mu.With(st => (*st).streams.Get(hdr.sid))
 		if let .Some(s) = streamOpt {
 			StreamPushData(s, payload)
 		}
@@ -412,7 +412,7 @@ fun HandleIncomingFrame(sess: ^SessionInner, hdr: FrameHeader, payload: Slice[U8
 	if hdr.cmd == CMD_UPD {
 		let upd = try DecodeUpdPayload(payload)
 		_ = (*sess).updRecv.FetchAdd(1)
-		let streamOpt: ?^StreamInner = (*sess).mu.With((st) => (*st).streams.Get(hdr.sid))
+		let streamOpt: ?^StreamInner = (*sess).mu.With(st => (*st).streams.Get(hdr.sid))
 		if let .Some(s) = streamOpt {
 			StreamApplyUpd(s, upd.consumed, upd.window)
 		}
@@ -479,7 +479,7 @@ fun WriteAllTcp(var tcp: net.TcpStream, data: Slice[U8]) -> Unit ! io.IoError {
 	.Ok(.())
 }
 
-fun WriteAllTls(var ts: tls.TlsStream, data: Slice[U8]) -> Unit ! io.IoError {
+fun WriteAllTls(var ts: tls.Stream, data: Slice[U8]) -> Unit ! io.IoError {
 	let total = data.Len()
 	var off: I64 = 0
 	for off < total {
@@ -619,7 +619,7 @@ fun RunCustomWriter(sess: ^SessionInner, custom: SmuxCustomTransport) {
 	}
 }
 
-fun RunTlsLoop(sess: ^SessionInner, ts0: tls.TlsStream) {
+fun RunTlsLoop(sess: ^SessionInner, ts0: tls.Stream) {
 	var ts = ts0
 	let pollMs: I64 = if BuildTarget.OS == .Windows { 20 } else { 5 }
 	ts.SetReadTimeout(time.Duration.FromMillis(pollMs))
@@ -814,7 +814,7 @@ def SmuxSession {
 	pub fun OpenStream(self) -> SmuxStream ! SmuxError {
 		let inner = self.inner
 		let initialWin = (*inner).config.maxStreamBuffer as U32
-		let created: ^StreamInner ! SmuxError = (*inner).mu.With((st) => {
+		let created: ^StreamInner ! SmuxError = (*inner).mu.With { st =>
 			if (*st).closed {
 				let err = (*st).closeErr ?? SmuxError.New(.SessionClosed, "smux: session closed")
 				return .Err(err)
@@ -828,7 +828,7 @@ def SmuxSession {
 			let s = NewStreamInner(sid, inner, initialWin)
 			(*st).streams.Set(sid, s)
 			.Ok(s)
-		})
+		}
 		let streamInner = try created
 		let synRaw = try EncodeWireFrame((*inner).config.version, CMD_SYN, (*streamInner).id, b"")
 		match SessionEnqueueWrite(inner, synRaw, true) {
@@ -848,7 +848,7 @@ def SmuxSession {
 
 	/// Returns the number of currently active streams in this session.
 	pub fun NumStreams(self) -> I64 {
-		(*self.inner).mu.With((st) => (*st).streams.Len())
+		(*self.inner).mu.With(st => (*st).streams.Len())
 	}
 
 	/// Returns `true` if this session is closed.
@@ -868,7 +868,7 @@ def SmuxSession {
 
 	/// Returns the terminal error that closed this session, if any.
 	pub fun LastError(self) -> ?SmuxError {
-		(*self.inner).mu.With((st) => (*st).closeErr)
+		(*self.inner).mu.With(st => (*st).closeErr)
 	}
 
 	/// Returns the total number of `CMD_NOP` keepalive frames sent.

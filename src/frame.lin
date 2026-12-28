@@ -97,7 +97,7 @@ pub fun EncodeHeader(hdr: FrameHeader) -> Array[U8, 8] {
 	[
 		hdr.ver, hdr.cmd, (len & 0xffu16) as U8, ((len >> 8u16) & 0xffu16) as U8,
 		(sid & 0xffu32) as U8, ((sid >> 8u32) & 0xffu32) as U8, ((sid >> 16u32) & 0xffu32) as U8,
-		((sid >> 24u32) & 0xffu32) as U8
+		((sid >> 24u32) & 0xffu32) as U8,
 	]
 }
 
@@ -144,7 +144,7 @@ pub fun EncodeUpdPayload(upd: UpdPayload) -> Array[U8, 8] {
 	[
 		(c & 0xffu32) as U8, ((c >> 8u32) & 0xffu32) as U8, ((c >> 16u32) & 0xffu32) as U8,
 		((c >> 24u32) & 0xffu32) as U8, (w & 0xffu32) as U8, ((w >> 8u32) & 0xffu32) as U8,
-		((w >> 16u32) & 0xffu32) as U8, ((w >> 24u32) & 0xffu32) as U8
+		((w >> 16u32) & 0xffu32) as U8, ((w >> 24u32) & 0xffu32) as U8,
 	]
 }
 
@@ -236,7 +236,7 @@ def Frame {
 				length: n as U16
 				sid: self.sid
 			},
-			dst
+			dst,
 		)
 		if n > 0 {
 			dst.AppendSlice(self.data.AsSlice())
@@ -286,7 +286,7 @@ pub fun EncodeWireFrame(ver: U8, cmd: U8, sid: U32, payload: Slice[U8]) -> List[
 			length: n as U16
 			sid: sid
 		},
-		out
+		out,
 	)
 	if n > 0 {
 		out.AppendSlice(payload)

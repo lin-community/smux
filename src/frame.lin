@@ -12,6 +12,8 @@
 //! | consumed U32 | window U32 |
 //! ```
 
+import core.mem
+
 /// Protocol version 1 (`xtaci/smux` v1).
 pub const VERSION_V1: U8 = 1u8
 
@@ -80,13 +82,28 @@ pub struct Frame {
 
 @NoGC
 fun ReadU16LE(raw: Slice[U8], off: I64) -> U16 {
-	(raw[off] as U16) | ((raw[off + 1] as U16) << 8u16)
+	if off < 0 || raw.Len() - off < 2 {
+		panic "smux.ReadU16LE: out of bounds"
+	}
+	fixed (raw) {
+		// SAFETY: overflow-safe subtraction check guarantees `off + 2 <= raw.Len()`.
+		unsafe {
+			mem.ReadUnaligned[U16]((raw.AsPtr() + off) as *U16)
+		}
+	}
 }
 
 @NoGC
 fun ReadU32LE(raw: Slice[U8], off: I64) -> U32 {
-	(raw[off] as U32) | ((raw[off + 1] as U32) << 8u32) | ((raw[off + 2] as U32) << 16u32) |
-		((raw[off + 3] as U32) << 24u32)
+	if off < 0 || raw.Len() - off < 4 {
+		panic "smux.ReadU32LE: out of bounds"
+	}
+	fixed (raw) {
+		// SAFETY: overflow-safe subtraction check guarantees `off + 4 <= raw.Len()`.
+		unsafe {
+			mem.ReadUnaligned[U32]((raw.AsPtr() + off) as *U32)
+		}
+	}
 }
 
 /// Encodes a `FrameHeader` into its exact 8-byte little-endian wire representation.
@@ -123,11 +140,21 @@ pub fun DecodeHeader(raw: Slice[U8]) -> FrameHeader ! SmuxError {
 	if cmd == CMD_UPD && ver == VERSION_V1 {
 		return .Err(SmuxError.New(.InvalidCommand, "smux: CMD_UPD is not allowed in v1"))
 	}
-	let length = ReadU16LE(raw, 2)
+	let length: U16 = fixed (raw) {
+		// SAFETY: `raw.Len() >= HEADER_SIZE` (8) checked above.
+		unsafe {
+			mem.ReadUnaligned[U16]((raw.AsPtr() + 2) as *U16)
+		}
+	}
 	if cmd == CMD_UPD && length as I64 != UPD_PAYLOAD_SIZE {
 		return .Err(SmuxError.New(.InvalidFrame, "smux: CMD_UPD payload length must be 8"))
 	}
-	let sid = ReadU32LE(raw, 4)
+	let sid: U32 = fixed (raw) {
+		// SAFETY: `raw.Len() >= HEADER_SIZE` (8) checked above.
+		unsafe {
+			mem.ReadUnaligned[U32]((raw.AsPtr() + 4) as *U32)
+		}
+	}
 	.Ok(FrameHeader{
 		ver: ver
 		cmd: cmd

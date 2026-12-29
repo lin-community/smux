@@ -479,7 +479,7 @@ fun WriteAllTcp(var tcp: net.TcpStream, data: Slice[U8]) -> Unit ! io.IoError {
 	.Ok(.())
 }
 
-fun WriteAllTls(var ts: tls.Stream, data: Slice[U8]) -> Unit ! io.IoError {
+fun WriteAllTls(var ts: tls.Stream[net.TcpStream], data: Slice[U8]) -> Unit ! io.IoError {
 	let total = data.Len()
 	var off: I64 = 0
 	for off < total {
@@ -619,7 +619,7 @@ fun RunCustomWriter(sess: ^SessionInner, custom: SmuxCustomTransport) {
 	}
 }
 
-fun RunTlsLoop(sess: ^SessionInner, ts0: tls.Stream) {
+fun RunTlsLoop(sess: ^SessionInner, ts0: tls.Stream[net.TcpStream]) {
 	var ts = ts0
 	let pollMs: I64 = if BuildTarget.OS == .Windows { 20 } else { 5 }
 	ts.SetReadTimeout(time.Duration.FromMillis(pollMs))

@@ -19,7 +19,7 @@ pub struct SmuxCustomTransport {
 /// Underlying bidirectional byte transport for a `SmuxSession`.
 pub enum SmuxTransport {
 	Plain(net.TcpStream)
-	Tls(tls.Stream)
+	Tls(tls.Stream[net.TcpStream])
 	Custom(SmuxCustomTransport)
 }
 
@@ -30,7 +30,7 @@ def SmuxTransport {
 	}
 
 	/// Wraps a `std.tls.Stream` as a `SmuxTransport.Tls`.
-	pub fun FromTls(stream: tls.Stream) -> SmuxTransport {
+	pub fun FromTls(stream: tls.Stream[net.TcpStream]) -> SmuxTransport {
 		SmuxTransport.Tls(stream)
 	}
 

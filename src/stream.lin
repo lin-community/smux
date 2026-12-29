@@ -95,24 +95,35 @@ fun CloseWriteWinNotifyLocked(inner: ^StreamInner, st: ^StreamBufState) {
 	}
 }
 
-fun StreamPushData(inner: ^StreamInner, payload: Slice[U8]) {
+fun StreamPushData(inner: ^StreamInner, payload: Slice[U8]) -> Unit ! SmuxError {
 	let n = payload.Len()
 	if n == 0 {
-		return
+		return .Ok(.())
 	}
+	let sess = (*inner).sess
+	let isV2 = (*sess).config.version == VERSION_V2
+	let maxStreamBuf = (*sess).config.maxStreamBuffer
 	let chunk = List[U8].WithCapacity(n)
 	chunk.AppendSlice(payload)
-	let accepted: Bool = (*inner).mu.With { st =>
+	let status: I64 = (*inner).mu.With { st =>
 		if (*st).localReadClosed || (*st).remoteFin || (*st).sessionClosed {
-			return false
+			return 0
+		}
+		let buffered = (*st).recvBuf.Len() - (*st).recvHead
+		if isV2 && (n > maxStreamBuf || buffered > maxStreamBuf - n) {
+			return -1
 		}
 		(*st).recvBuf.AppendSlice(chunk.AsSlice())
-		true
+		1
 	}
-	if accepted {
-		_ = (*(*inner).sess).bucket.FetchSub(n)
+	if status < 0 {
+		return .Err(SmuxError.New(.BufferOverflow, "smux: peer exceeded v2 stream receive window"))
+	}
+	if status > 0 {
+		_ = (*sess).bucket.FetchSub(n)
 		_ = (*inner).readNotify.TrySend(.())
 	}
+	.Ok(.())
 }
 
 fun StreamMarkRemoteFin(inner: ^StreamInner) -> Bool {
@@ -356,9 +367,11 @@ def SmuxStream: io.Reader {
 									.Ok(_) => {
 										_ = (*sess).updSent.FetchAdd(1)
 									}
+									// Best-effort non-blocking UPD: queue full or session closing; subsequent Read or Close recovers.
 									.Err(_) => {}
 								}
 							}
+							// Unreachable for fixed 8-byte UPD payload; ignored defensively.
 							.Err(_) => {}
 						}
 					}
@@ -537,8 +550,10 @@ def SmuxStream: Close {
 		if res.0 {
 			match EncodeWireFrame((*sess).config.version, CMD_FIN, sid, b"") {
 				.Ok(raw) => {
+					// Best-effort FIN on stream Close: session may already be closing or write queue saturated.
 					_ = SessionEnqueueWrite(sess, raw, false)
 				}
+				// Unreachable for 0-byte FIN payload.
 				.Err(_) => {}
 			}
 		}

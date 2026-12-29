@@ -149,6 +149,9 @@ pub fun DecodeHeader(raw: Slice[U8]) -> FrameHeader ! SmuxError {
 	if cmd == CMD_UPD && length as I64 != UPD_PAYLOAD_SIZE {
 		return .Err(SmuxError.New(.InvalidFrame, "smux: CMD_UPD payload length must be 8"))
 	}
+	if (cmd == CMD_SYN || cmd == CMD_FIN || cmd == CMD_NOP) && length != 0u16 {
+		return .Err(SmuxError.New(.InvalidFrame, "smux: control frame must have zero payload length"))
+	}
 	let sid: U32 = fixed (raw) {
 		// SAFETY: `raw.Len() >= HEADER_SIZE` (8) checked above.
 		unsafe {
@@ -255,6 +258,9 @@ def Frame {
 		}
 		if self.cmd == CMD_UPD && n != UPD_PAYLOAD_SIZE {
 			return .Err(SmuxError.New(.InvalidFrame, "smux: CMD_UPD payload length must be 8"))
+		}
+		if (self.cmd == CMD_SYN || self.cmd == CMD_FIN || self.cmd == CMD_NOP) && n != 0 {
+			return .Err(SmuxError.New(.InvalidFrame, "smux: control frame must have zero payload length"))
 		}
 		EncodeHeaderInto(
 			FrameHeader{

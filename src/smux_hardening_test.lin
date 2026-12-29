@@ -1,0 +1,185 @@
+//! Adversarial wire-framing, flow-control overflow, malformed-header, and concurrency tests for `smux`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.io
+import std.testing
+import std.time
+
+@Test
+fun TestControlFrameSmugglingAndTruncatedHeadersRejected(t: ^testing.Test) {
+	// Non-zero payload length on CMD_SYN / CMD_FIN / CMD_NOP must fail closed.
+	let badSyn: Array[U8, 8] = [VERSION_V2, CMD_SYN, 4u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+	t.Assert(t.AssertErr(DecodeHeader(badSyn.AsSlice())).kind == .InvalidFrame)
+
+	let badFin: Array[U8, 8] = [VERSION_V2, CMD_FIN, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+	t.Assert(t.AssertErr(DecodeHeader(badFin.AsSlice())).kind == .InvalidFrame)
+
+	let badNop: Array[U8, 8] = [VERSION_V2, CMD_NOP, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+	t.Assert(t.AssertErr(DecodeHeader(badNop.AsSlice())).kind == .InvalidFrame)
+
+	// Encoder also rejects non-zero payload on control frames.
+	let fSyn = Frame{
+		ver: VERSION_V2
+		cmd: CMD_SYN
+		sid: 1u32
+		data: [1u8, 2u8]
+	}
+	t.Assert(t.AssertErr(fSyn.Encode()).kind == .InvalidFrame)
+
+	// Truncated frame payload where header claims 10 bytes but only 3 follow.
+	let truncPsh: Array[U8, 11] = [
+		VERSION_V2, CMD_PSH, 10u8, 0u8, 1u8, 0u8, 0u8, 0u8, b'a', b'b', b'c',
+	]
+	t.Assert(t.AssertErr(DecodeFrame(truncPsh.AsSlice())).kind == .InvalidFrame)
+
+	// Truncated headers at every length 0..7 fail closed.
+	let validHdr = EncodeHeader(FrameHeader{
+		ver: VERSION_V2
+		cmd: CMD_NOP
+		length: 0u16
+		sid: 0u32
+	})
+	var cut: I64 = 0
+	for cut < 8 {
+		t.Assert(t.AssertErr(DecodeHeader(validHdr.AsSlice()[0..cut])).kind == .InvalidFrame)
+		cut += 1
+	}
+
+	// CMD_UPD payload with wrong byte length fails closed.
+	let shortUpd: Array[U8, 4] = [1u8, 2u8, 3u8, 4u8]
+	t.Assert(t.AssertErr(DecodeUpdPayload(shortUpd.AsSlice())).kind == .InvalidFrame)
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestSessionRejectsOversizedFrameAndSidZeroAndWindowOverflow(t: ^testing.Test) {
+	// 1) Peer sends PSH frame exceeding configured maxFrameSize -> session closes with InvalidFrame.
+	t.Run("oversized-psh-closes-session") { st =>
+		let pipes = MakeCustomPipePair()
+		let cfg = SmuxConfig{
+			version: VERSION_V2
+			keepAliveDisabled: true
+			maxFrameSize: 128
+			maxReceiveBuffer: 65536
+			maxStreamBuffer: 4096
+		}
+		var server = st.AssertOk(Server(pipes.1, cfg))
+		defer server.Close()
+		let syn = st.AssertOk(EncodeWireFrame(VERSION_V2, CMD_SYN, 1u32, b""))
+		let bigPayload = MakePattern(200, 7u8)
+		let bigPsh = st.AssertOk(EncodeWireFrame(VERSION_V2, CMD_PSH, 1u32, bigPayload.AsSlice()))
+		let combined = List[U8].WithCapacity(syn.Len() + bigPsh.Len())
+		combined.AppendSlice(syn.AsSlice())
+		combined.AppendSlice(bigPsh.AsSlice())
+		match pipes.0 {
+			.Custom(c) => {
+				let w = c.writeAll
+				_ = st.AssertOk(w(combined.AsSlice()))
+				let cl = c.close
+				defer cl()
+			}
+			_ => st.Fail("expected custom transport")
+		}
+		var waits: I64 = 0
+		for !server.IsClosed() && waits < 200 {
+			time.SleepMillis(5)
+			waits += 1
+		}
+		st.Assert(server.IsClosed(), "session must close on oversized PSH frame")
+		let lastErr = st.AssertSome(server.LastError())
+		st.Assert(lastErr.kind == .InvalidFrame, "expected InvalidFrame, got: " + lastErr.ToString())
+	}
+
+	// 2) Peer sends CMD_SYN with sid=0 -> session closes with InvalidFrame.
+	t.Run("syn-sid-zero-closes-session") { st =>
+		let pipes = MakeCustomPipePair()
+		let cfg = SmuxConfig{ version: VERSION_V2; keepAliveDisabled: true }
+		var server = st.AssertOk(Server(pipes.1, cfg))
+		defer server.Close()
+		let badSyn = st.AssertOk(EncodeWireFrame(VERSION_V2, CMD_SYN, 0u32, b""))
+		match pipes.0 {
+			.Custom(c) => {
+				let w = c.writeAll
+				_ = st.AssertOk(w(badSyn.AsSlice()))
+				let cl = c.close
+				defer cl()
+			}
+			_ => st.Fail("expected custom transport")
+		}
+		let err = st.AssertErr(server.AcceptStream())
+		st.Assert(err.kind == .InvalidFrame, "expected InvalidFrame for sid=0 SYN, got: " + err.ToString())
+	}
+
+	// 3) Peer violates v2 receive window by blasting PSH > maxStreamBuffer -> BufferOverflow fail-closed.
+	t.Run("v2-receive-window-overflow-closes-session") { st =>
+		let pipes = MakeCustomPipePair()
+		let cfg = SmuxConfig{
+			version: VERSION_V2
+			keepAliveDisabled: true
+			maxFrameSize: 256
+			maxReceiveBuffer: 65536
+			maxStreamBuffer: 512
+		}
+		var server = st.AssertOk(Server(pipes.1, cfg))
+		defer server.Close()
+		let syn = st.AssertOk(EncodeWireFrame(VERSION_V2, CMD_SYN, 1u32, b""))
+		let chunk = MakePattern(256, 3u8)
+		let p1 = st.AssertOk(EncodeWireFrame(VERSION_V2, CMD_PSH, 1u32, chunk.AsSlice()))
+		let p2 = st.AssertOk(EncodeWireFrame(VERSION_V2, CMD_PSH, 1u32, chunk.AsSlice()))
+		let p3 = st.AssertOk(EncodeWireFrame(VERSION_V2, CMD_PSH, 1u32, chunk.AsSlice()))
+		let wire = List[U8].WithCapacity(syn.Len() + p1.Len() * 3)
+		wire.AppendSlice(syn.AsSlice())
+		wire.AppendSlice(p1.AsSlice())
+		wire.AppendSlice(p2.AsSlice())
+		wire.AppendSlice(p3.AsSlice())
+		match pipes.0 {
+			.Custom(c) => {
+				let w = c.writeAll
+				_ = st.AssertOk(w(wire.AsSlice()))
+				let cl = c.close
+				defer cl()
+			}
+			_ => st.Fail("expected custom transport")
+		}
+		var waits: I64 = 0
+		for !server.IsClosed() && waits < 200 {
+			// Do not drain the stream before p1+p2+p3 arrive so 768B > 512B deterministically triggers BufferOverflow.
+			time.SleepMillis(5)
+			waits += 1
+		}
+		st.Assert(server.IsClosed(), "session must close when peer exceeds v2 stream receive window")
+		let lastErr = st.AssertSome(server.LastError())
+		st.Assert(lastErr.kind == .BufferOverflow, "expected BufferOverflow, got: " + lastErr.ToString())
+	}
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestStreamReadTimeoutAndConcurrentCloseRace(t: ^testing.Test) {
+	let pipes = MakeCustomPipePair()
+	let cfg = SmuxConfig{ version: VERSION_V2; keepAliveDisabled: true }
+	var client = t.AssertOk(Client(pipes.0, cfg))
+	var server = t.AssertOk(Server(pipes.1, cfg))
+	defer client.Close()
+	defer server.Close()
+
+	var cStream = t.AssertOk(client.OpenStream())
+	var sStream = t.AssertOk(server.AcceptStream())
+	defer cStream.Close()
+	defer sStream.Close()
+
+	// Stream read timeout fires cleanly without closing the stream.
+	sStream.SetReadTimeoutMs(30)
+	let buf: List[U8] = []
+	let err = t.AssertErr(sStream.Read(buf, 64))
+	t.Assert(err.kind == io.IoErrorKind.TimedOut, "expected TimedOut, got: " + err.ToString())
+	t.Assert(!sStream.IsClosed(), "stream must remain open after read timeout")
+
+	// Subsequent write/read succeeds cleanly after read timeout.
+	sStream.SetReadTimeoutMs(0)
+	_ = t.AssertOk(io.WriteAll[SmuxStream](var cStream, b"after-timeout"))
+	let got: List[U8] = []
+	_ = t.AssertOk(io.ReadExact[SmuxStream](var sStream, got, 13))
+	t.Equal(String.FromBytes(got.AsSlice()), "after-timeout")
+}

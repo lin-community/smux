@@ -22,6 +22,11 @@ jobs:
         os: [ubuntu-latest, windows-latest]
 
     steps:
+      - name: Configure Git LF (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v4
 
       - name: Install Lin (Unix)
@@ -47,7 +52,15 @@ jobs:
         run: lin fmt --check .
 
       - name: Type check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
+
+      - name: Cross-target check (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          lin check --deny-warnings --target x86_64-linux .
+          lin check --deny-warnings --target x86_64-windows .
+          lin check --deny-warnings --target wasm32-wasi .
 
       - name: Run tests
         run: lin test --no-cache -v .
@@ -69,3 +82,25 @@ jobs:
             echo "ERROR: lin.toml must not hand-write pure"
             exit 1
           fi
+          python3 - <<'PY'
+          import pathlib, re, sys
+          missing = []
+          for p in sorted(pathlib.Path("src").rglob("*.lin")):
+              if p.name.endswith("_test.lin") or p.name.endswith("_bench_test.lin"):
+                  continue
+              lines = p.read_text(encoding="utf-8").splitlines()
+              for i, line in enumerate(lines):
+                  s = line.strip()
+                  if s.startswith("//"):
+                      continue
+                  if re.search(r"\bunsafe\b", line):
+                      ctx = "\n".join(lines[max(0, i - 3):i + 1])
+                      if "SAFETY:" not in ctx:
+                          missing.append(f"{p}:{i + 1}: {s}")
+          if missing:
+              print("ERROR: unsafe usage missing // SAFETY: comment:")
+              for m in missing:
+                  print(" ", m)
+              sys.exit(1)
+          print("All non-test unsafe usages annotated with // SAFETY:.")
+          PY

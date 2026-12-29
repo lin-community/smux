@@ -349,6 +349,9 @@ fun HandleIncomingFrame(sess: ^SessionInner, hdr: FrameHeader, payload: Slice[U8
 
 	if hdr.cmd == CMD_SYN {
 		let sid = hdr.sid
+		if sid == 0u32 {
+			return .Err(SmuxError.New(.InvalidFrame, "smux: CMD_SYN stream id must be non-zero"))
+		}
 		let initialWin = (*sess).config.maxStreamBuffer as U32
 		let created: ?^StreamInner = (*sess).mu.With { st =>
 			if (*st).closed {
@@ -370,9 +373,11 @@ fun HandleIncomingFrame(sess: ^SessionInner, hdr: FrameHeader, payload: Slice[U8
 							.Ok(_) => {
 								_ = (*sess).updSent.FetchAdd(1)
 							}
+							// Best-effort initial UPD: session closing or write queue full.
 							.Err(_) => {}
 						}
 					}
+					// Unreachable for fixed 8-byte UPD payload.
 					.Err(_) => {}
 				}
 			}
@@ -384,6 +389,7 @@ fun HandleIncomingFrame(sess: ^SessionInner, hdr: FrameHeader, payload: Slice[U8
 					.Ok(raw) => {
 						_ = SessionEnqueueWrite(sess, raw, false)
 					}
+					// Unreachable for 0-byte FIN payload.
 					.Err(_) => {}
 				}
 			}
@@ -404,7 +410,7 @@ fun HandleIncomingFrame(sess: ^SessionInner, hdr: FrameHeader, payload: Slice[U8
 	if hdr.cmd == CMD_PSH {
 		let streamOpt: ?^StreamInner = (*sess).mu.With(st => (*st).streams.Get(hdr.sid))
 		if let .Some(s) = streamOpt {
-			StreamPushData(s, payload)
+			try StreamPushData(s, payload)
 		}
 		return .Ok(.())
 	}
@@ -430,6 +436,9 @@ fun ProcessReadBuffer(sess: ^SessionInner, buf: List[U8], var pos: I64) -> I64 !
 		}
 		let hdr = try DecodeHeader(buf.AsSlice()[pos..pos + HEADER_SIZE])
 		let payloadLen = hdr.length as I64
+		if hdr.cmd == CMD_PSH && payloadLen > (*sess).config.maxFrameSize {
+			return .Err(SmuxError.New(.InvalidFrame, "smux: incoming PSH payload exceeds maxFrameSize"))
+		}
 		let totalLen = HEADER_SIZE + payloadLen
 		if avail < totalLen {
 			break
@@ -724,9 +733,11 @@ fun RunKeepAlive(sess: ^SessionInner) {
 							_ = (*sess).nopSent.FetchAdd(1)
 							(*sess).lastSendNs.Store(now)
 						}
+						// Best-effort keepalive NOP: write queue full (session already active) or closing.
 						.Err(_) => {}
 					}
 				}
+				// Unreachable for 0-byte NOP payload.
 				.Err(_) => {}
 			}
 		}

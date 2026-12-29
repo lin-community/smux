@@ -11,13 +11,13 @@ Pure-Lin stream multiplexing library strictly wire-compatible with [`xtaci/smux`
 - **Flow control & backpressure**: per-stream v2 `CMD_UPD` receive-window accounting with automatic writer blocking and resume.
 - **Keepalive & liveness**: periodic `CMD_NOP` heartbeats and idle receive-timeout detection.
 - **`std.io` native streams (`SmuxStream`)**: implements `std.io.Reader` and `std.io.Writer`, plus TCP-style half-close (`CloseWrite` / `Close`).
-- **Zero external dependencies**: pure Lin, `[pure]` compatible.
+- **Zero external dependencies & `0 unsafe`**: 100% pure safe Lin, `[pure]` compatible.
 
 ## Installation
 
 ```toml
 [dependencies]
-"lin-community/smux" = "0.1.1"
+"lin-community/smux" = "0.1.3"
 ```
 
 ## Quick Start
@@ -40,6 +40,17 @@ try stream.CloseWrite()
 
 let reply = try io.ReadAll[smux.SmuxStream](var stream)
 ```
+
+## Benchmarks
+
+Measured with `lin bench . --samples 5 --time 200ms` on Apple Silicon (`aarch64-macos`, `Lin 0.22.0-rc.1`):
+
+| Benchmark | `0.1.2` Baseline | `0.1.3` Optimized | Speedup | Throughput | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BenchStreamEcho4KiBCustom` | `18.6 us` (`24.5 KB / 20a`) | `14.5 us` | `1.28x` | `270.1 MB/s` | `8.1 KB` | `4` |
+| `BenchUpdPayloadEncodeDecode` | `16.5 ns` (`463.6 MB/s`) | `13.8 ns` | `1.20x` | `552.1 MB/s` | `0 B` | `0` |
+| `BenchHeaderEncodeDecode` | `14.6 ns` (`522.1 MB/s`) | `14.5 ns` | `1.01x` | `526.8 MB/s` | `0 B` | `0` |
+| `BenchFrameEncodeDecode1KiB` | `416.0 ns` (`2.31 GB/s`) | `419.9 ns` | `0.99x` | `2.29 GB/s` | `1.0 KB` | `2` |
 
 ## License
 

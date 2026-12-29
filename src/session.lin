@@ -10,10 +10,13 @@ import std.time
 import std.tls
 
 const WRITE_QUEUE_MAX_ITEMS: I64 = 512
+const WRITE_BUF_POOL_MAX: I64 = 16
+const WRITE_BUF_POOL_MAX_LEN: I64 = 16384
 const READ_CHUNK_BYTES: I64 = 16384
 
 struct WriteQueueState {
 	items: List[List[U8]]
+	freeBufs: List[List[U8]]
 	head: I64
 	closed: Bool
 	closeErr: ?SmuxError
@@ -32,6 +35,7 @@ fun NewWriteQueue(maxItems: I64) -> ^WriteQueue {
 	box WriteQueue{
 		mu: Mutex[WriteQueueState].New(WriteQueueState{
 			items: []
+			freeBufs: []
 			head: 0
 			closed: false
 			closeErr: .None
@@ -44,8 +48,33 @@ fun NewWriteQueue(maxItems: I64) -> ^WriteQueue {
 	}
 }
 
+fun WriteQueueAcquireBuf(q: ^WriteQueue, minCap: I64) -> List[U8] {
+	let reused: ?List[U8] = (*q).mu.With { st =>
+		if (*st).freeBufs.Len() > 0 {
+			return (*st).freeBufs.Pop()
+		}
+		.None
+	}
+	match reused {
+		.Some(buf) => buf
+		.None => List[U8].WithCapacity(minCap)
+	}
+}
+
+fun WriteQueueRecycleBuf(q: ^WriteQueue, buf: List[U8]) {
+	if buf.Len() > WRITE_BUF_POOL_MAX_LEN {
+		return
+	}
+	buf.Clear()
+	(*q).mu.With { st =>
+		if !(*st).closed && (*st).freeBufs.Len() < WRITE_BUF_POOL_MAX {
+			(*st).freeBufs.Push(buf)
+		}
+	}
+}
+
 enum PushStep {
-	Pushed
+	Pushed(Bool)
 	Wait
 	FullDrop
 	Closed(SmuxError)
@@ -66,11 +95,13 @@ fun WriteQueuePush(q: ^WriteQueue, raw: List[U8], blockIfFull: Bool) -> Unit ! S
 				return PushStep.Wait
 			}
 			(*st).items.Push(raw)
-			PushStep.Pushed
+			PushStep.Pushed(queued == 0)
 		}
 		match step {
-			.Pushed => {
-				_ = (*q).notEmpty.TrySend(.())
+			.Pushed(wasEmpty) => {
+				if wasEmpty {
+					_ = (*q).notEmpty.TrySend(.())
+				}
 				return .Ok(.())
 			}
 			.FullDrop => return .Err(SmuxError.New(.BufferOverflow, "smux: write queue full"))
@@ -84,7 +115,7 @@ fun WriteQueuePush(q: ^WriteQueue, raw: List[U8], blockIfFull: Bool) -> Unit ! S
 }
 
 enum PopStep {
-	Item(List[U8])
+	Item(List[U8], Bool)
 	Empty
 	Closed
 }
@@ -93,6 +124,7 @@ fun WriteQueueTryPop(q: ^WriteQueue) -> PopStep {
 	let res: PopStep = (*q).mu.With { st =>
 		let avail = (*st).items.Len() - (*st).head
 		if avail > 0 {
+			let wasFull = avail >= (*q).maxItems
 			let item = (*st).items[(*st).head]
 			(*st).head += 1
 			if (*st).head >= (*st).items.Len() {
@@ -109,7 +141,7 @@ fun WriteQueueTryPop(q: ^WriteQueue) -> PopStep {
 				(*st).items = next
 				(*st).head = 0
 			}
-			return PopStep.Item(item)
+			return PopStep.Item(item, wasFull)
 		}
 		if (*st).closed {
 			return PopStep.Closed
@@ -117,8 +149,10 @@ fun WriteQueueTryPop(q: ^WriteQueue) -> PopStep {
 		PopStep.Empty
 	}
 	match res {
-		.Item(_) => {
-			_ = (*q).notFull.TrySend(.())
+		.Item(_, wasFull) => {
+			if wasFull {
+				_ = (*q).notFull.TrySend(.())
+			}
 		}
 		_ => {}
 	}
@@ -128,7 +162,7 @@ fun WriteQueueTryPop(q: ^WriteQueue) -> PopStep {
 fun WriteQueuePop(q: ^WriteQueue) -> ?List[U8] {
 	for true {
 		match WriteQueueTryPop(q) {
-			.Item(raw) => return .Some(raw)
+			.Item(raw, _) => return .Some(raw)
 			.Closed => return .None
 			.Empty => {
 				_ = <-(*q).notEmpty
@@ -141,6 +175,7 @@ fun WriteQueuePop(q: ^WriteQueue) -> ?List[U8] {
 fun WriteQueueClose(q: ^WriteQueue, err: SmuxError) {
 	(*q).mu.With { st =>
 		(*st).closed = true
+		(*st).freeBufs.Clear()
 		if (*st).closeErr == .None {
 			(*st).closeErr = .Some(err)
 		}
@@ -290,6 +325,14 @@ struct SessionInner {
 	updRecv: atomic.I64
 }
 
+fun SessionAcquireWriteBuf(sess: ^SessionInner, minCap: I64) -> List[U8] {
+	WriteQueueAcquireBuf((*sess).writeQ, minCap)
+}
+
+fun SessionRecycleWriteBuf(sess: ^SessionInner, buf: List[U8]) {
+	WriteQueueRecycleBuf((*sess).writeQ, buf)
+}
+
 fun SessionEnqueueWrite(sess: ^SessionInner, raw: List[U8], blockIfFull: Bool) -> Unit ! SmuxError {
 	WriteQueuePush((*sess).writeQ, raw, blockIfFull)
 }
@@ -336,11 +379,37 @@ fun CloseSessionWithError(sess: ^SessionInner, err: SmuxError) {
 	}
 }
 
-fun HandleIncomingFrame(sess: ^SessionInner, hdr: FrameHeader, payload: Slice[U8]) -> Unit ! SmuxError {
+fun HandleIncomingFrameFromBuf(
+	sess: ^SessionInner,
+	hdr: FrameHeader,
+	src: List[U8],
+	payloadOff: I64,
+	payloadLen: I64,
+) -> Unit ! SmuxError {
 	if hdr.ver != (*sess).config.version {
 		return .Err(SmuxError.New(.InvalidVersion, "smux: peer protocol version mismatch"))
 	}
-	(*sess).lastRecvNs.Store(time.NowNanos())
+	if !(*sess).config.keepAliveDisabled {
+		(*sess).lastRecvNs.Store(time.NowNanos())
+	}
+
+	if hdr.cmd == CMD_PSH {
+		let streamOpt: ?^StreamInner = (*sess).mu.With(st => (*st).streams.Get(hdr.sid))
+		if let .Some(s) = streamOpt {
+			try StreamPushDataFromBuf(s, src, payloadOff, payloadLen)
+		}
+		return .Ok(.())
+	}
+
+	if hdr.cmd == CMD_UPD {
+		let upd = try DecodeUpdPayload(src.AsSlice()[payloadOff..payloadOff + payloadLen])
+		_ = (*sess).updRecv.FetchAdd(1)
+		let streamOpt: ?^StreamInner = (*sess).mu.With(st => (*st).streams.Get(hdr.sid))
+		if let .Some(s) = streamOpt {
+			StreamApplyUpd(s, upd.consumed, upd.window)
+		}
+		return .Ok(.())
+	}
 
 	if hdr.cmd == CMD_NOP {
 		_ = (*sess).nopRecv.FetchAdd(1)
@@ -367,18 +436,19 @@ fun HandleIncomingFrame(sess: ^SessionInner, hdr: FrameHeader, payload: Slice[U8
 		if let .Some(streamInner) = created {
 			if (*sess).config.version == VERSION_V2 {
 				let updBytes = EncodeUpdPayload(UpdPayload{ consumed: 0u32; window: initialWin })
-				match EncodeWireFrame(VERSION_V2, CMD_UPD, sid, updBytes.AsSlice()) {
-					.Ok(raw) => {
+				let raw = SessionAcquireWriteBuf(sess, HEADER_SIZE + UPD_PAYLOAD_SIZE)
+				match EncodeWireFrameInto(VERSION_V2, CMD_UPD, sid, updBytes.AsSlice(), raw) {
+					.Ok(_) => {
 						match SessionEnqueueWrite(sess, raw, false) {
 							.Ok(_) => {
 								_ = (*sess).updSent.FetchAdd(1)
 							}
 							// Best-effort initial UPD: session closing or write queue full.
-							.Err(_) => {}
+							.Err(_) => SessionRecycleWriteBuf(sess, raw)
 						}
 					}
 					// Unreachable for fixed 8-byte UPD payload.
-					.Err(_) => {}
+					.Err(_) => SessionRecycleWriteBuf(sess, raw)
 				}
 			}
 			if !AcceptQueuePush((*sess).acceptQ, SmuxStream{ inner: streamInner }) {
@@ -407,24 +477,6 @@ fun HandleIncomingFrame(sess: ^SessionInner, hdr: FrameHeader, payload: Slice[U8
 		return .Ok(.())
 	}
 
-	if hdr.cmd == CMD_PSH {
-		let streamOpt: ?^StreamInner = (*sess).mu.With(st => (*st).streams.Get(hdr.sid))
-		if let .Some(s) = streamOpt {
-			try StreamPushData(s, payload)
-		}
-		return .Ok(.())
-	}
-
-	if hdr.cmd == CMD_UPD {
-		let upd = try DecodeUpdPayload(payload)
-		_ = (*sess).updRecv.FetchAdd(1)
-		let streamOpt: ?^StreamInner = (*sess).mu.With(st => (*st).streams.Get(hdr.sid))
-		if let .Some(s) = streamOpt {
-			StreamApplyUpd(s, upd.consumed, upd.window)
-		}
-		return .Ok(.())
-	}
-
 	.Err(SmuxError.New(.InvalidCommand, "smux: unknown frame command"))
 }
 
@@ -443,9 +495,9 @@ fun ProcessReadBuffer(sess: ^SessionInner, buf: List[U8], var pos: I64) -> I64 !
 		if avail < totalLen {
 			break
 		}
-		let payload = buf.AsSlice()[pos + HEADER_SIZE..pos + totalLen]
+		let payloadOff = pos + HEADER_SIZE
 		pos += totalLen
-		try HandleIncomingFrame(sess, hdr, payload)
+		try HandleIncomingFrameFromBuf(sess, hdr, buf, payloadOff, payloadLen)
 	}
 	if pos == buf.Len() {
 		buf.Clear()
@@ -548,16 +600,21 @@ fun RunPlainReader(sess: ^SessionInner, tcp0: net.TcpStream) {
 
 fun RunPlainWriter(sess: ^SessionInner, tcp0: net.TcpStream) {
 	var tcp = tcp0
+	let trackSend = !(*sess).config.keepAliveDisabled
 	for true {
 		match WriteQueuePop((*sess).writeQ) {
 			.None => return
 			.Some(raw) => {
 				if raw.Len() == 0 {
+					SessionRecycleWriteBuf(sess, raw)
 					continue
 				}
 				match WriteAllTcp(var tcp, raw.AsSlice()) {
 					.Ok(_) => {
-						(*sess).lastSendNs.Store(time.NowNanos())
+						SessionRecycleWriteBuf(sess, raw)
+						if trackSend {
+							(*sess).lastSendNs.Store(time.NowNanos())
+						}
 					}
 					.Err(e) => {
 						CloseSessionWithError(sess, SmuxError.FromIoError(e))
@@ -607,16 +664,21 @@ fun RunCustomReader(sess: ^SessionInner, custom: SmuxCustomTransport) {
 
 fun RunCustomWriter(sess: ^SessionInner, custom: SmuxCustomTransport) {
 	let writeFn = custom.writeAll
+	let trackSend = !(*sess).config.keepAliveDisabled
 	for true {
 		match WriteQueuePop((*sess).writeQ) {
 			.None => return
 			.Some(raw) => {
 				if raw.Len() == 0 {
+					SessionRecycleWriteBuf(sess, raw)
 					continue
 				}
 				match writeFn(raw.AsSlice()) {
 					.Ok(_) => {
-						(*sess).lastSendNs.Store(time.NowNanos())
+						SessionRecycleWriteBuf(sess, raw)
+						if trackSend {
+							(*sess).lastSendNs.Store(time.NowNanos())
+						}
 					}
 					.Err(e) => {
 						CloseSessionWithError(sess, SmuxError.FromIoError(e))
@@ -632,6 +694,7 @@ fun RunTlsLoop(sess: ^SessionInner, ts0: tls.Stream[net.TcpStream]) {
 	var ts = ts0
 	let pollMs: I64 = if BuildTarget.OS == .Windows { 20 } else { 5 }
 	ts.SetReadTimeout(time.Duration.FromMillis(pollMs))
+	let trackSend = !(*sess).config.keepAliveDisabled
 	let buf = List[U8].WithCapacity(READ_CHUNK_BYTES)
 	var pos: I64 = 0
 	for !(*sess).closed.Load() {
@@ -639,11 +702,14 @@ fun RunTlsLoop(sess: ^SessionInner, ts0: tls.Stream[net.TcpStream]) {
 		var writeFailed = false
 		for true {
 			match WriteQueueTryPop((*sess).writeQ) {
-				.Item(raw) => {
+				.Item(raw, _) => {
 					if raw.Len() > 0 {
 						match WriteAllTls(var ts, raw.AsSlice()) {
 							.Ok(_) => {
-								(*sess).lastSendNs.Store(time.NowNanos())
+								SessionRecycleWriteBuf(sess, raw)
+								if trackSend {
+									(*sess).lastSendNs.Store(time.NowNanos())
+								}
 							}
 							.Err(e) => {
 								CloseSessionWithError(sess, SmuxError.FromIoError(e))
@@ -651,6 +717,8 @@ fun RunTlsLoop(sess: ^SessionInner, ts0: tls.Stream[net.TcpStream]) {
 								break
 							}
 						}
+					} else {
+						SessionRecycleWriteBuf(sess, raw)
 					}
 				}
 				.Empty => break

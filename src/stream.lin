@@ -95,16 +95,14 @@ fun CloseWriteWinNotifyLocked(inner: ^StreamInner, st: ^StreamBufState) {
 	}
 }
 
-fun StreamPushData(inner: ^StreamInner, payload: Slice[U8]) -> Unit ! SmuxError {
-	let n = payload.Len()
-	if n == 0 {
+fun StreamPushDataFromBuf(inner: ^StreamInner, src: List[U8], off: I64, n: I64) -> Unit ! SmuxError {
+	if n <= 0 {
 		return .Ok(.())
 	}
 	let sess = (*inner).sess
 	let isV2 = (*sess).config.version == VERSION_V2
 	let maxStreamBuf = (*sess).config.maxStreamBuffer
-	let chunk = List[U8].WithCapacity(n)
-	chunk.AppendSlice(payload)
+	// status: -1=overflow, 0=dropped(closed/fin), 1=appended(non-empty), 2=appended(was-empty)
 	let status: I64 = (*inner).mu.With { st =>
 		if (*st).localReadClosed || (*st).remoteFin || (*st).sessionClosed {
 			return 0
@@ -113,15 +111,19 @@ fun StreamPushData(inner: ^StreamInner, payload: Slice[U8]) -> Unit ! SmuxError 
 		if isV2 && (n > maxStreamBuf || buffered > maxStreamBuf - n) {
 			return -1
 		}
-		(*st).recvBuf.AppendSlice(chunk.AsSlice())
-		1
+		(*st).recvBuf.AppendSlice(src.AsSlice()[off..off + n])
+		if buffered == 0 { 2 } else { 1 }
 	}
 	if status < 0 {
 		return .Err(SmuxError.New(.BufferOverflow, "smux: peer exceeded v2 stream receive window"))
 	}
 	if status > 0 {
-		_ = (*sess).bucket.FetchSub(n)
-		_ = (*inner).readNotify.TrySend(.())
+		if !isV2 {
+			_ = (*sess).bucket.FetchSub(n)
+		}
+		if status == 2 {
+			_ = (*inner).readNotify.TrySend(.())
+		}
 	}
 	.Ok(.())
 }
@@ -330,7 +332,7 @@ def SmuxStream: io.Reader {
 					if isV2 && !(*st).remoteFin && !(*st).localReadClosed && !(*st).sessionClosed {
 						(*st).numRead = WrappingAddU32((*st).numRead, take)
 						(*st).incr = WrappingAddU32((*st).incr, take)
-						if (*st).incr as I64 >= halfWin || (remaining == 0 && (*st).incr as I64 > 0) {
+						if (*st).incr as I64 >= halfWin {
 							sendUpd = true
 							updConsumed = (*st).numRead
 							updWindow = maxWin as U32
@@ -357,22 +359,27 @@ def SmuxStream: io.Reader {
 
 			match step {
 				.GotBytes(take, sendUpd, updConsumed, updWindow) => {
-					_ = (*sess).bucket.FetchAdd(take)
-					SessionNotifyBucket(sess)
+					if !isV2 {
+						let prevBucket = (*sess).bucket.FetchAdd(take)
+						if prevBucket <= 0 {
+							SessionNotifyBucket(sess)
+						}
+					}
 					if sendUpd {
 						let updBytes = EncodeUpdPayload(UpdPayload{ consumed: updConsumed; window: updWindow })
-						match EncodeWireFrame(VERSION_V2, CMD_UPD, (*inner).id, updBytes.AsSlice()) {
-							.Ok(raw) => {
+						let raw = SessionAcquireWriteBuf(sess, HEADER_SIZE + UPD_PAYLOAD_SIZE)
+						match EncodeWireFrameInto(VERSION_V2, CMD_UPD, (*inner).id, updBytes.AsSlice(), raw) {
+							.Ok(_) => {
 								match SessionEnqueueWrite(sess, raw, false) {
 									.Ok(_) => {
 										_ = (*sess).updSent.FetchAdd(1)
 									}
 									// Best-effort non-blocking UPD: queue full or session closing; subsequent Read or Close recovers.
-									.Err(_) => {}
+									.Err(_) => SessionRecycleWriteBuf(sess, raw)
 								}
 							}
 							// Unreachable for fixed 8-byte UPD payload; ignored defensively.
-							.Err(_) => {}
+							.Err(_) => SessionRecycleWriteBuf(sess, raw)
 						}
 					}
 					return .Ok(take)
@@ -466,9 +473,11 @@ def SmuxStream: io.Writer {
 
 			match step {
 				.Allowed(chunk) => {
-					let raw = match EncodeWireFrame(ver, CMD_PSH, (*inner).id, data[written..written + chunk]) {
-						.Ok(r) => r
+					let raw = SessionAcquireWriteBuf(sess, HEADER_SIZE + chunk)
+					match EncodeWireFrameInto(ver, CMD_PSH, (*inner).id, data[written..written + chunk], raw) {
+						.Ok(_) => {}
 						.Err(e) => {
+							SessionRecycleWriteBuf(sess, raw)
 							if written > 0 {
 								return .Ok(written)
 							}
@@ -480,6 +489,7 @@ def SmuxStream: io.Writer {
 							written += chunk
 						}
 						.Err(e) => {
+							SessionRecycleWriteBuf(sess, raw)
 							if written > 0 {
 								return .Ok(written)
 							}

@@ -17,7 +17,7 @@
 
 ```toml
 [dependencies]
-"lin-community/smux" = "0.1.3"
+"lin-community/smux" = "0.1.5"
 ```
 
 ## 快速开始
@@ -43,14 +43,14 @@ let reply = try io.ReadAll[smux.SmuxStream](var stream)
 
 ## 性能基准
 
-在 Apple Silicon（`aarch64-macos`，`Lin 0.22.0-rc.1`）下使用 `lin bench . --samples 5 --time 200ms` 实测：
+在 Apple Silicon（`aarch64-macos`，`Lin 0.22.0`）下使用 `lin bench --opt speed --time 100ms --samples 5 .` 实测：
 
-| 基准项 | `0.1.2` 基线 | `0.1.3` 优化后 | 加速比 | 吞吐量 | B/op | allocs/op |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchStreamEcho4KiBCustom` | `18.6 us`（`24.5 KB / 20a`） | `14.5 us` | `1.28x` | `270.1 MB/s` | `8.1 KB` | `4` |
-| `BenchUpdPayloadEncodeDecode` | `16.5 ns`（`463.6 MB/s`） | `13.8 ns` | `1.20x` | `552.1 MB/s` | `0 B` | `0` |
-| `BenchHeaderEncodeDecode` | `14.6 ns`（`522.1 MB/s`） | `14.5 ns` | `1.01x` | `526.8 MB/s` | `0 B` | `0` |
-| `BenchFrameEncodeDecode1KiB` | `416.0 ns`（`2.31 GB/s`） | `419.9 ns` | `0.99x` | `2.29 GB/s` | `1.0 KB` | `2` |
+| 基准项 | `0.1.5` 中位数 | 吞吐量 | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: |
+| `BenchStreamEcho4KiBCustom` | **`13.0 us`** | `299.3 MB/s` | `8.1 KB` | `5` |
+| `BenchUpdPayloadEncodeDecode` | **`15.4 ns`** | `494.1 MB/s` | **`0 B`** | **`0`** |
+| `BenchHeaderEncodeDecode` | **`15.5 ns`** | `493.8 MB/s` | **`0 B`** | **`0`** |
+| `BenchFrameEncodeDecode1KiB` | **`424.4 ns`** | `2.26 GB/s` | `1.0 KB` | `2` |
 
 ## 许可证
 

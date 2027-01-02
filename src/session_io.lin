@@ -1,0 +1,441 @@
+//! `SmuxSession` transport framing I/O loops, incoming frame dispatch, and keepalive task.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.io
+import std.net
+import std.time
+import std.tls
+
+fun HandleIncomingFrameFromBuf(
+	sess: ^SessionInner,
+	hdr: FrameHeader,
+	src: List[U8],
+	payloadOff: I64,
+	payloadLen: I64,
+) -> Unit ! SmuxError {
+	if hdr.ver != (*sess).config.version {
+		return .Err(SmuxError.New(.InvalidVersion, "smux: peer protocol version mismatch"))
+	}
+	if !(*sess).config.keepAliveDisabled {
+		(*sess).lastRecvNs.Store(time.NowNanos())
+	}
+
+	if hdr.cmd == CMD_PSH {
+		let streamOpt: ?^StreamInner = (*sess).mu.With(st => (*st).streams.Get(hdr.sid))
+		if let .Some(s) = streamOpt {
+			try StreamPushDataFromBuf(s, src, payloadOff, payloadLen)
+		}
+		return .Ok(.())
+	}
+
+	if hdr.cmd == CMD_UPD {
+		let upd = try DecodeUpdPayload(src.AsSlice()[payloadOff..payloadOff + payloadLen])
+		_ = (*sess).updRecv.FetchAdd(1)
+		let streamOpt: ?^StreamInner = (*sess).mu.With(st => (*st).streams.Get(hdr.sid))
+		if let .Some(s) = streamOpt {
+			StreamApplyUpd(s, upd.consumed, upd.window)
+		}
+		return .Ok(.())
+	}
+
+	if hdr.cmd == CMD_NOP {
+		_ = (*sess).nopRecv.FetchAdd(1)
+		return .Ok(.())
+	}
+
+	if hdr.cmd == CMD_SYN {
+		let sid = hdr.sid
+		if sid == 0u32 {
+			return .Err(SmuxError.New(.InvalidFrame, "smux: CMD_SYN stream id must be non-zero"))
+		}
+		let initialWin = (*sess).config.maxStreamBuffer as U32
+		let created: ?^StreamInner = (*sess).mu.With { st =>
+			if (*st).closed {
+				return .None
+			}
+			if (*st).streams.Has(sid) {
+				return .None
+			}
+			let s = NewStreamInner(sid, sess, initialWin)
+			(*st).streams.Set(sid, s)
+			.Some(s)
+		}
+		if let .Some(streamInner) = created {
+			if (*sess).config.version == VERSION_V2 {
+				let updBytes = EncodeUpdPayload(UpdPayload{ consumed: 0u32; window: initialWin })
+				let raw = SessionAcquireWriteBuf(sess, HEADER_SIZE + UPD_PAYLOAD_SIZE)
+				match EncodeWireFrameInto(VERSION_V2, CMD_UPD, sid, updBytes.AsSlice(), raw) {
+					.Ok(_) => {
+						match SessionEnqueueWrite(sess, raw, false) {
+							.Ok(_) => {
+								_ = (*sess).updSent.FetchAdd(1)
+							}
+							// Best-effort initial UPD: session closing or write queue full.
+							.Err(_) => SessionRecycleWriteBuf(sess, raw)
+						}
+					}
+					// Unreachable for fixed 8-byte UPD payload.
+					.Err(_) => SessionRecycleWriteBuf(sess, raw)
+				}
+			}
+			if !AcceptQueuePush((*sess).acceptQ, SmuxStream{ inner: streamInner }) {
+				// Accept backlog full or session closing: send FIN and drop stream cleanly.
+				SessionRemoveStream(sess, sid)
+				StreamMarkSessionClosed(streamInner, SmuxError.New(.BufferOverflow, "smux: accept backlog full"))
+				match EncodeWireFrame((*sess).config.version, CMD_FIN, sid, b"") {
+					.Ok(raw) => {
+						_ = SessionEnqueueWrite(sess, raw, false)
+					}
+					// Unreachable for 0-byte FIN payload.
+					.Err(_) => {}
+				}
+			}
+		}
+		return .Ok(.())
+	}
+
+	if hdr.cmd == CMD_FIN {
+		let streamOpt: ?^StreamInner = (*sess).mu.With(st => (*st).streams.Get(hdr.sid))
+		if let .Some(s) = streamOpt {
+			if StreamMarkRemoteFin(s) {
+				SessionRemoveStream(sess, hdr.sid)
+			}
+		}
+		return .Ok(.())
+	}
+
+	.Err(SmuxError.New(.InvalidCommand, "smux: unknown frame command"))
+}
+
+fun ProcessReadBuffer(sess: ^SessionInner, buf: List[U8], var pos: I64) -> I64 ! SmuxError {
+	for true {
+		let avail = buf.Len() - pos
+		if avail < HEADER_SIZE {
+			break
+		}
+		let hdr = try DecodeHeader(buf.AsSlice()[pos..pos + HEADER_SIZE])
+		let payloadLen = hdr.length as I64
+		if hdr.cmd == CMD_PSH && payloadLen > (*sess).config.maxFrameSize {
+			return .Err(SmuxError.New(.InvalidFrame, "smux: incoming PSH payload exceeds maxFrameSize"))
+		}
+		let totalLen = HEADER_SIZE + payloadLen
+		if avail < totalLen {
+			break
+		}
+		let payloadOff = pos + HEADER_SIZE
+		pos += totalLen
+		try HandleIncomingFrameFromBuf(sess, hdr, buf, payloadOff, payloadLen)
+	}
+	if pos == buf.Len() {
+		buf.Clear()
+		return .Ok(0)
+	}
+	if pos >= 4096 && pos * 2 >= buf.Len() {
+		let rem = buf.Len() - pos
+		var i: I64 = 0
+		for i < rem {
+			buf.Set(i, buf[pos + i])
+			i += 1
+		}
+		for buf.Len() > rem {
+			_ = buf.Pop()
+		}
+		return .Ok(0)
+	}
+	.Ok(pos)
+}
+
+fun WriteAllTcp(var tcp: net.TcpStream, data: Slice[U8]) -> Unit ! io.IoError {
+	let total = data.Len()
+	var off: I64 = 0
+	for off < total {
+		match tcp.Write(data[off..total]) {
+			.Ok(n) => {
+				if n <= 0 {
+					return .Err(io.IoError.New(.WriteZero, "smux: tcp closed during write"))
+				}
+				off += n
+			}
+			.Err(e) => {
+				if e.kind == .Interrupted {
+					continue
+				}
+				return .Err(e)
+			}
+		}
+	}
+	.Ok(.())
+}
+
+fun WriteAllTls(var ts: tls.Stream[net.TcpStream], data: Slice[U8]) -> Unit ! io.IoError {
+	let total = data.Len()
+	var off: I64 = 0
+	for off < total {
+		match ts.Write(data[off..total]) {
+			.Ok(n) => {
+				if n <= 0 {
+					return .Err(io.IoError.New(.WriteZero, "smux: tls closed during write"))
+				}
+				off += n
+			}
+			.Err(e) => {
+				if e.kind == .Interrupted {
+					continue
+				}
+				return .Err(e)
+			}
+		}
+	}
+	.Ok(.())
+}
+
+fun RunPlainReader(sess: ^SessionInner, tcp0: net.TcpStream) {
+	var tcp = tcp0
+	let buf = List[U8].WithCapacity(READ_CHUNK_BYTES)
+	var pos: I64 = 0
+	for !(*sess).closed.Load() {
+		if (*sess).config.version == VERSION_V1 && (*sess).bucket.Load() <= 0 {
+			_ = (*sess).bucketNotify.RecvTimeoutMs(10)
+			continue
+		}
+		match tcp.Read(buf, READ_CHUNK_BYTES) {
+			.Ok(n) => {
+				if n == 0 {
+					CloseSessionWithError(sess, SmuxError.New(.SessionClosed, "smux: transport EOF"))
+					return
+				}
+				match ProcessReadBuffer(sess, buf, var pos) {
+					.Ok(nextPos) => {
+						pos = nextPos
+					}
+					.Err(err) => {
+						CloseSessionWithError(sess, err)
+						return
+					}
+				}
+			}
+			.Err(e) => {
+				if e.kind == .Interrupted || e.kind == .TimedOut {
+					continue
+				}
+				CloseSessionWithError(sess, SmuxError.FromIoError(e))
+				return
+			}
+		}
+	}
+}
+
+fun RunPlainWriter(sess: ^SessionInner, tcp0: net.TcpStream) {
+	var tcp = tcp0
+	let trackSend = !(*sess).config.keepAliveDisabled
+	for true {
+		match WriteQueuePop((*sess).writeQ) {
+			.None => return
+			.Some(raw) => {
+				if raw.Len() == 0 {
+					SessionRecycleWriteBuf(sess, raw)
+					continue
+				}
+				match WriteAllTcp(var tcp, raw.AsSlice()) {
+					.Ok(_) => {
+						SessionRecycleWriteBuf(sess, raw)
+						if trackSend {
+							(*sess).lastSendNs.Store(time.NowNanos())
+						}
+					}
+					.Err(e) => {
+						CloseSessionWithError(sess, SmuxError.FromIoError(e))
+						return
+					}
+				}
+			}
+		}
+	}
+}
+
+fun RunCustomReader(sess: ^SessionInner, custom: SmuxCustomTransport) {
+	let readFn = custom.readInto
+	let buf = List[U8].WithCapacity(READ_CHUNK_BYTES)
+	var pos: I64 = 0
+	for !(*sess).closed.Load() {
+		if (*sess).config.version == VERSION_V1 && (*sess).bucket.Load() <= 0 {
+			_ = (*sess).bucketNotify.RecvTimeoutMs(10)
+			continue
+		}
+		match readFn(buf, READ_CHUNK_BYTES) {
+			.Ok(n) => {
+				if n == 0 {
+					CloseSessionWithError(sess, SmuxError.New(.SessionClosed, "smux: transport EOF"))
+					return
+				}
+				match ProcessReadBuffer(sess, buf, var pos) {
+					.Ok(nextPos) => {
+						pos = nextPos
+					}
+					.Err(err) => {
+						CloseSessionWithError(sess, err)
+						return
+					}
+				}
+			}
+			.Err(e) => {
+				if e.kind == .Interrupted || e.kind == .TimedOut {
+					continue
+				}
+				CloseSessionWithError(sess, SmuxError.FromIoError(e))
+				return
+			}
+		}
+	}
+}
+
+fun RunCustomWriter(sess: ^SessionInner, custom: SmuxCustomTransport) {
+	let writeFn = custom.writeAll
+	let trackSend = !(*sess).config.keepAliveDisabled
+	for true {
+		match WriteQueuePop((*sess).writeQ) {
+			.None => return
+			.Some(raw) => {
+				if raw.Len() == 0 {
+					SessionRecycleWriteBuf(sess, raw)
+					continue
+				}
+				match writeFn(raw.AsSlice()) {
+					.Ok(_) => {
+						SessionRecycleWriteBuf(sess, raw)
+						if trackSend {
+							(*sess).lastSendNs.Store(time.NowNanos())
+						}
+					}
+					.Err(e) => {
+						CloseSessionWithError(sess, SmuxError.FromIoError(e))
+						return
+					}
+				}
+			}
+		}
+	}
+}
+
+fun RunTlsLoop(sess: ^SessionInner, ts0: tls.Stream[net.TcpStream]) {
+	var ts = ts0
+	let pollMs: I64 = if BuildTarget.OS == .Windows { 20 } else { 5 }
+	ts.SetReadTimeout(time.Duration.FromMillis(pollMs))
+	let trackSend = !(*sess).config.keepAliveDisabled
+	let buf = List[U8].WithCapacity(READ_CHUNK_BYTES)
+	var pos: I64 = 0
+	for !(*sess).closed.Load() {
+		// Drain all pending outbound frames first.
+		var writeFailed = false
+		for true {
+			match WriteQueueTryPop((*sess).writeQ) {
+				.Item(raw, _) => {
+					if raw.Len() > 0 {
+						match WriteAllTls(var ts, raw.AsSlice()) {
+							.Ok(_) => {
+								SessionRecycleWriteBuf(sess, raw)
+								if trackSend {
+									(*sess).lastSendNs.Store(time.NowNanos())
+								}
+							}
+							.Err(e) => {
+								CloseSessionWithError(sess, SmuxError.FromIoError(e))
+								writeFailed = true
+								break
+							}
+						}
+					} else {
+						SessionRecycleWriteBuf(sess, raw)
+					}
+				}
+				.Empty => break
+				.Closed => {
+					writeFailed = true
+					break
+				}
+			}
+		}
+		if writeFailed || (*sess).closed.Load() {
+			break
+		}
+		if (*sess).config.version == VERSION_V1 && (*sess).bucket.Load() <= 0 {
+			_ = (*sess).bucketNotify.RecvTimeoutMs(pollMs)
+			continue
+		}
+		match ts.Read(buf, READ_CHUNK_BYTES) {
+			.Ok(n) => {
+				if n == 0 {
+					CloseSessionWithError(sess, SmuxError.New(.SessionClosed, "smux: transport EOF"))
+					break
+				}
+				match ProcessReadBuffer(sess, buf, var pos) {
+					.Ok(nextPos) => {
+						pos = nextPos
+					}
+					.Err(err) => {
+						CloseSessionWithError(sess, err)
+						break
+					}
+				}
+			}
+			.Err(e) => {
+				if e.kind == .Interrupted || e.kind == .TimedOut {
+					continue
+				}
+				CloseSessionWithError(sess, SmuxError.FromIoError(e))
+				break
+			}
+		}
+	}
+	ts.Close()
+}
+
+fun RunKeepAlive(sess: ^SessionInner) {
+	let intervalMs = (*sess).config.keepAliveIntervalMs
+	let timeoutMs = (*sess).config.keepAliveTimeoutMs
+	let intervalNs = intervalMs * 1000000
+	let timeoutNs = timeoutMs * 1000000
+	var tickMs = intervalMs / 2
+	if timeoutMs / 4 < tickMs {
+		tickMs = timeoutMs / 4
+	}
+	if tickMs < 5 {
+		tickMs = 5
+	}
+	if tickMs > 250 {
+		tickMs = 250
+	}
+
+	for !(*sess).closed.Load() {
+		match (*sess).doneCh.RecvTimeoutMs(tickMs) {
+			.Closed => return
+			.Ok(_) => return
+			.Empty => {}
+		}
+		if (*sess).closed.Load() {
+			return
+		}
+		let now = time.NowNanos()
+		if now - (*sess).lastRecvNs.Load() >= timeoutNs {
+			CloseSessionWithError(sess, SmuxError.New(.Timeout, "smux: keepalive timeout"))
+			return
+		}
+		if now - (*sess).lastSendNs.Load() >= intervalNs {
+			match EncodeWireFrame((*sess).config.version, CMD_NOP, 0u32, b"") {
+				.Ok(raw) => {
+					match SessionEnqueueWrite(sess, raw, false) {
+						.Ok(_) => {
+							_ = (*sess).nopSent.FetchAdd(1)
+							(*sess).lastSendNs.Store(now)
+						}
+						// Best-effort keepalive NOP: write queue full (session already active) or closing.
+						.Err(_) => {}
+					}
+				}
+				// Unreachable for 0-byte NOP payload.
+				.Err(_) => {}
+			}
+		}
+	}
+}

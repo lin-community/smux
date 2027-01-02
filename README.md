@@ -17,7 +17,7 @@ Pure-Lin stream multiplexing library strictly wire-compatible with [`xtaci/smux`
 
 ```toml
 [dependencies]
-"lin-community/smux" = "0.1.3"
+"lin-community/smux" = "0.1.5"
 ```
 
 ## Quick Start
@@ -43,14 +43,14 @@ let reply = try io.ReadAll[smux.SmuxStream](var stream)
 
 ## Benchmarks
 
-Measured with `lin bench . --samples 5 --time 200ms` on Apple Silicon (`aarch64-macos`, `Lin 0.22.0-rc.1`):
+Measured with `lin bench --opt speed --time 100ms --samples 5 .` on Apple Silicon (`aarch64-macos`, `Lin 0.22.0`):
 
-| Benchmark | `0.1.2` Baseline | `0.1.3` Optimized | Speedup | Throughput | B/op | allocs/op |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchStreamEcho4KiBCustom` | `18.6 us` (`24.5 KB / 20a`) | `14.5 us` | `1.28x` | `270.1 MB/s` | `8.1 KB` | `4` |
-| `BenchUpdPayloadEncodeDecode` | `16.5 ns` (`463.6 MB/s`) | `13.8 ns` | `1.20x` | `552.1 MB/s` | `0 B` | `0` |
-| `BenchHeaderEncodeDecode` | `14.6 ns` (`522.1 MB/s`) | `14.5 ns` | `1.01x` | `526.8 MB/s` | `0 B` | `0` |
-| `BenchFrameEncodeDecode1KiB` | `416.0 ns` (`2.31 GB/s`) | `419.9 ns` | `0.99x` | `2.29 GB/s` | `1.0 KB` | `2` |
+| Benchmark | `0.1.5` Median | Throughput | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: |
+| `BenchStreamEcho4KiBCustom` | **`13.0 us`** | `299.3 MB/s` | `8.1 KB` | `5` |
+| `BenchUpdPayloadEncodeDecode` | **`15.4 ns`** | `494.1 MB/s` | **`0 B`** | **`0`** |
+| `BenchHeaderEncodeDecode` | **`15.5 ns`** | `493.8 MB/s` | **`0 B`** | **`0`** |
+| `BenchFrameEncodeDecode1KiB` | **`424.4 ns`** | `2.26 GB/s` | `1.0 KB` | `2` |
 
 ## License
 

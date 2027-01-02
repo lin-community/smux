@@ -1,0 +1,291 @@
+//! Bounded write and accept queues with reusable buffer pooling for `SmuxSession`.
+
+@file:When(BuildTarget.HAS_NET)
+
+const WRITE_QUEUE_MAX_ITEMS: I64 = 512
+const WRITE_BUF_POOL_MAX: I64 = 16
+const WRITE_BUF_POOL_MAX_LEN: I64 = 16384
+const READ_CHUNK_BYTES: I64 = 16384
+
+struct WriteQueueState {
+	items: List[List[U8]]
+	freeBufs: List[List[U8]]
+	head: I64
+	closed: Bool
+	closeErr: ?SmuxError
+	notEmptyClosed: Bool
+	notFullClosed: Bool
+}
+
+struct WriteQueue {
+	mu: Mutex[WriteQueueState]
+	notEmpty: Channel[Unit]
+	notFull: Channel[Unit]
+	maxItems: I64
+}
+
+fun NewWriteQueue(maxItems: I64) -> ^WriteQueue {
+	box WriteQueue{
+		mu: Mutex[WriteQueueState].New(WriteQueueState{
+			items: []
+			freeBufs: []
+			head: 0
+			closed: false
+			closeErr: .None
+			notEmptyClosed: false
+			notFullClosed: false
+		})
+		notEmpty: Channel[Unit].New(1)
+		notFull: Channel[Unit].New(1)
+		maxItems: maxItems
+	}
+}
+
+fun WriteQueueAcquireBuf(q: ^WriteQueue, minCap: I64) -> List[U8] {
+	let reused: ?List[U8] = (*q).mu.With { st =>
+		if (*st).freeBufs.Len() > 0 {
+			return (*st).freeBufs.Pop()
+		}
+		.None
+	}
+	match reused {
+		.Some(buf) => buf
+		.None => List[U8].WithCapacity(minCap)
+	}
+}
+
+fun WriteQueueRecycleBuf(q: ^WriteQueue, buf: List[U8]) {
+	if buf.Len() > WRITE_BUF_POOL_MAX_LEN {
+		return
+	}
+	buf.Clear()
+	(*q).mu.With { st =>
+		if !(*st).closed && (*st).freeBufs.Len() < WRITE_BUF_POOL_MAX {
+			(*st).freeBufs.Push(buf)
+		}
+	}
+}
+
+enum PushStep {
+	Pushed(Bool)
+	Wait
+	FullDrop
+	Closed(SmuxError)
+}
+
+fun WriteQueuePush(q: ^WriteQueue, raw: List[U8], blockIfFull: Bool) -> Unit ! SmuxError {
+	for true {
+		let step: PushStep = (*q).mu.With { st =>
+			if (*st).closed {
+				let err = (*st).closeErr ?? SmuxError.New(.SessionClosed, "smux: session closed")
+				return PushStep.Closed(err)
+			}
+			let queued = (*st).items.Len() - (*st).head
+			if queued >= (*q).maxItems {
+				if !blockIfFull {
+					return PushStep.FullDrop
+				}
+				return PushStep.Wait
+			}
+			(*st).items.Push(raw)
+			PushStep.Pushed(queued == 0)
+		}
+		match step {
+			.Pushed(wasEmpty) => {
+				if wasEmpty {
+					_ = (*q).notEmpty.TrySend(.())
+				}
+				return .Ok(.())
+			}
+			.FullDrop => return .Err(SmuxError.New(.BufferOverflow, "smux: write queue full"))
+			.Closed(err) => return .Err(err)
+			.Wait => {
+				_ = <-(*q).notFull
+			}
+		}
+	}
+	.Ok(.())
+}
+
+enum PopStep {
+	Item(List[U8], Bool)
+	Empty
+	Closed
+}
+
+fun WriteQueueTryPop(q: ^WriteQueue) -> PopStep {
+	let res: PopStep = (*q).mu.With { st =>
+		let avail = (*st).items.Len() - (*st).head
+		if avail > 0 {
+			let wasFull = avail >= (*q).maxItems
+			let item = (*st).items[(*st).head]
+			(*st).head += 1
+			if (*st).head >= (*st).items.Len() {
+				(*st).items.Clear()
+				(*st).head = 0
+			} else if (*st).head >= 64 && (*st).head * 2 >= (*st).items.Len() {
+				let rem = (*st).items.Len() - (*st).head
+				let next = List[List[U8]].WithCapacity(rem)
+				var i = (*st).head
+				for i < (*st).items.Len() {
+					next.Push((*st).items[i])
+					i += 1
+				}
+				(*st).items = next
+				(*st).head = 0
+			}
+			return PopStep.Item(item, wasFull)
+		}
+		if (*st).closed {
+			return PopStep.Closed
+		}
+		PopStep.Empty
+	}
+	match res {
+		.Item(_, wasFull) => {
+			if wasFull {
+				_ = (*q).notFull.TrySend(.())
+			}
+		}
+		_ => {}
+	}
+	res
+}
+
+fun WriteQueuePop(q: ^WriteQueue) -> ?List[U8] {
+	for true {
+		match WriteQueueTryPop(q) {
+			.Item(raw, _) => return .Some(raw)
+			.Closed => return .None
+			.Empty => {
+				_ = <-(*q).notEmpty
+			}
+		}
+	}
+	.None
+}
+
+fun WriteQueueClose(q: ^WriteQueue, err: SmuxError) {
+	(*q).mu.With { st =>
+		(*st).closed = true
+		(*st).freeBufs.Clear()
+		if (*st).closeErr == .None {
+			(*st).closeErr = .Some(err)
+		}
+		if !(*st).notEmptyClosed {
+			(*st).notEmptyClosed = true
+			var ch = (*q).notEmpty
+			ch.Close()
+		}
+		if !(*st).notFullClosed {
+			(*st).notFullClosed = true
+			var ch = (*q).notFull
+			ch.Close()
+		}
+	}
+}
+
+struct AcceptQueueState {
+	items: List[SmuxStream]
+	head: I64
+	closed: Bool
+	closeErr: ?SmuxError
+	notEmptyClosed: Bool
+}
+
+struct AcceptQueue {
+	mu: Mutex[AcceptQueueState]
+	notEmpty: Channel[Unit]
+	maxItems: I64
+}
+
+fun NewAcceptQueue(maxItems: I64) -> ^AcceptQueue {
+	box AcceptQueue{
+		mu: Mutex[AcceptQueueState].New(AcceptQueueState{
+			items: []
+			head: 0
+			closed: false
+			closeErr: .None
+			notEmptyClosed: false
+		})
+		notEmpty: Channel[Unit].New(1)
+		maxItems: maxItems
+	}
+}
+
+fun AcceptQueuePush(q: ^AcceptQueue, s: SmuxStream) -> Bool {
+	let ok: Bool = (*q).mu.With { st =>
+		if (*st).closed {
+			return false
+		}
+		let queued = (*st).items.Len() - (*st).head
+		if queued >= (*q).maxItems {
+			return false
+		}
+		(*st).items.Push(s)
+		true
+	}
+	if ok {
+		_ = (*q).notEmpty.TrySend(.())
+	}
+	ok
+}
+
+enum AcceptPopStep {
+	Item(SmuxStream)
+	Wait
+	Closed(SmuxError)
+}
+
+fun AcceptQueuePop(q: ^AcceptQueue) -> SmuxStream ! SmuxError {
+	for true {
+		let step: AcceptPopStep = (*q).mu.With { st =>
+			if (*st).head < (*st).items.Len() {
+				let item = (*st).items[(*st).head]
+				(*st).head += 1
+				if (*st).head >= (*st).items.Len() {
+					(*st).items.Clear()
+					(*st).head = 0
+				} else if (*st).head >= 32 && (*st).head * 2 >= (*st).items.Len() {
+					let rem = (*st).items.Len() - (*st).head
+					let next = List[SmuxStream].WithCapacity(rem)
+					var i = (*st).head
+					for i < (*st).items.Len() {
+						next.Push((*st).items[i])
+						i += 1
+					}
+					(*st).items = next
+					(*st).head = 0
+				}
+				return AcceptPopStep.Item(item)
+			}
+			if (*st).closed {
+				let err = (*st).closeErr ?? SmuxError.New(.SessionClosed, "smux: session closed")
+				return AcceptPopStep.Closed(err)
+			}
+			AcceptPopStep.Wait
+		}
+		match step {
+			.Item(s) => return .Ok(s)
+			.Closed(err) => return .Err(err)
+			.Wait => {
+				_ = <-(*q).notEmpty
+			}
+		}
+	}
+	.Err(SmuxError.New(.SessionClosed, "smux: session closed"))
+}
+
+fun AcceptQueueClose(q: ^AcceptQueue, err: SmuxError) {
+	(*q).mu.With { st =>
+		(*st).closed = true
+		if (*st).closeErr == .None {
+			(*st).closeErr = .Some(err)
+		}
+		if !(*st).notEmptyClosed {
+			(*st).notEmptyClosed = true
+			var ch = (*q).notEmpty
+			ch.Close()
+		}
+	}
+}
